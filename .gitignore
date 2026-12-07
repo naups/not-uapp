@@ -1,0 +1,37 @@
+# Build & IDE outputs
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/app/.cxx/
+android-app/local.properties
+.gradle/
+.idea/
+*.iml
+*.apk
+*.aab
+*.so
+*.o
+*.a
+lib/
+
+# Device snapshots & temporary captures
+snapshots/
+dumpsys-*.txt
+*.log
+*.tmp
+*.flac
+*.wav
+
+# Keep non-README markdown files local only
+*.md
+!README.md
+
+# AI/Agent & local development notes
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.agent/
+.agents/
+.cursor/
+TOOLS/
+tools/

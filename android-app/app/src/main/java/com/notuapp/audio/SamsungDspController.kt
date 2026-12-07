@@ -1,0 +1,142 @@
+package com.notuapp.audio
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.util.Log
+
+object SamsungDspController {
+    private const val TAG = "NotUappDsp"
+    private val SA_URI: Uri = Uri.parse("content://com.sec.android.app.soundalive.compatibility.SAContentProvider")
+    private val ADAPT_URI: Uri = Uri.parse("content://com.sec.hearingadjust.compatibility.AdaptSoundProvider")
+    private val RETRY_DELAYS_MS = longArrayOf(250L, 500L, 1000L, 1000L, 1000L)
+
+    @Volatile
+    var exclusiveActive: Boolean = false
+
+    fun queryColumn(ctx: Context, uri: Uri, col: String): String? {
+        return try {
+            ctx.contentResolver.query(uri, arrayOf(col), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "query($col) failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun insertWithRetry(
+        ctx: Context,
+        uri: Uri,
+        values: ContentValues,
+        verifyUri: Uri?,
+        verifyCol: String?,
+        expectedValue: String?
+    ): Boolean {
+        for (attempt in 0..RETRY_DELAYS_MS.size) {
+            try {
+                val res = ctx.contentResolver.insert(uri, values)
+                if (res != null) {
+                    if (verifyUri == null || verifyCol == null || expectedValue == null) return true
+                    val readBack = queryColumn(ctx, verifyUri, verifyCol)
+                    if (readBack == expectedValue) return true
+                    Log.w(TAG, "verify $verifyCol expected=$expectedValue got=$readBack (attempt $attempt)")
+                } else {
+                    Log.w(TAG, "insert $uri returned null (attempt $attempt)")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "insert $uri error (attempt $attempt): ${e.message}")
+            }
+            if (attempt < RETRY_DELAYS_MS.size) {
+                Thread.sleep(RETRY_DELAYS_MS[attempt])
+            }
+        }
+        return false
+    }
+
+    fun setUsbDspClean(ctx: Context): String {
+        val adaptValues = ContentValues().apply {
+            put("ADAPT_SOUND_SWITCH", false)
+        }
+        val adaptOk = insertWithRetry(ctx, ADAPT_URI, adaptValues, ADAPT_URI, "ADAPT_SOUND_SWITCH", "false")
+
+        val saValues = ContentValues().apply {
+            put("AUDIO_PATH", 6)
+            put("EQUALIZER_PRESET_INDEX", 0)
+            put("VOLUME_NORMALIZATION_EFFECT", 0)
+            put("K2HD_EFFECT", 0)
+            put("SOUND_ALIVE_EFFECT", 0)
+            put("CONCERT_HALL_EFFECT", 0)
+        }
+        val saOk = insertWithRetry(ctx, SA_URI, saValues, null, null, null)
+        val presetName = queryColumn(ctx, ADAPT_URI, "ADAPT_SOUND_PRESET_NAME")
+        val msg = "USB_CLEAN adaptOk=$adaptOk saOk=$saOk preset=$presetName"
+        Log.i(TAG, msg)
+        return msg
+    }
+
+    fun restoreEverydayDsp(ctx: Context): String {
+        if (exclusiveActive) {
+            Log.i(TAG, "Skip restoreEverydayDsp because exclusiveActive=true")
+            return "SKIPPED_EXCLUSIVE_ACTIVE"
+        }
+        val adaptValues = ContentValues().apply {
+            put("ADAPT_SOUND_SWITCH", true)
+        }
+        val adaptOk = insertWithRetry(ctx, ADAPT_URI, adaptValues, ADAPT_URI, "ADAPT_SOUND_SWITCH", "true")
+        val presetName = queryColumn(ctx, ADAPT_URI, "ADAPT_SOUND_PRESET_NAME")
+        val msg = "EVERYDAY_RESTORE adaptOk=$adaptOk preset=$presetName"
+        Log.i(TAG, msg)
+        return msg
+    }
+
+    fun runGateG1Test(ctx: Context): String {
+        val sb = StringBuilder()
+        val beforeAdapt = queryColumn(ctx, ADAPT_URI, "ADAPT_SOUND_SWITCH")
+        val beforePreset = queryColumn(ctx, ADAPT_URI, "ADAPT_SOUND_PRESET_NAME")
+        val beforeEq = queryColumn(ctx, SA_URI, "EQUALIZER_PRESET_INDEX")
+        val beforeVolNorm = queryColumn(ctx, SA_URI, "VOLUME_NORMALIZATION_EFFECT")
+        sb.appendLine("Initial: Adapt=$beforeAdapt ($beforePreset), SA EQ=$beforeEq, VolNorm=$beforeVolNorm")
+
+        val onOk = insertWithRetry(
+            ctx,
+            ADAPT_URI,
+            ContentValues().apply { put("ADAPT_SOUND_SWITCH", true) },
+            ADAPT_URI,
+            "ADAPT_SOUND_SWITCH",
+            "true"
+        )
+        val midAdapt = queryColumn(ctx, ADAPT_URI, "ADAPT_SOUND_SWITCH")
+        val midPreset = queryColumn(ctx, ADAPT_URI, "ADAPT_SOUND_PRESET_NAME")
+
+        val offOk = insertWithRetry(
+            ctx,
+            ADAPT_URI,
+            ContentValues().apply { put("ADAPT_SOUND_SWITCH", false) },
+            ADAPT_URI,
+            "ADAPT_SOUND_SWITCH",
+            "false"
+        )
+        val afterAdapt = queryColumn(ctx, ADAPT_URI, "ADAPT_SOUND_SWITCH")
+
+        val saValues = ContentValues().apply {
+            put("AUDIO_PATH", 6)
+            put("EQUALIZER_PRESET_INDEX", 0)
+            put("VOLUME_NORMALIZATION_EFFECT", 0)
+            put("K2HD_EFFECT", 0)
+            put("SOUND_ALIVE_EFFECT", 0)
+            put("CONCERT_HALL_EFFECT", 0)
+        }
+        val saOk = insertWithRetry(ctx, SA_URI, saValues, null, null, null)
+        val afterEq = queryColumn(ctx, SA_URI, "EQUALIZER_PRESET_INDEX")
+        val afterVolNorm = queryColumn(ctx, SA_URI, "VOLUME_NORMALIZATION_EFFECT")
+
+        val pass = onOk && offOk && saOk && midAdapt == "true" && afterAdapt == "false" && afterEq == "0" && afterVolNorm == "0"
+        sb.appendLine("Toggle ON: ok=$onOk -> $midAdapt ($midPreset)")
+        sb.appendLine("Toggle OFF (USB safe): ok=$offOk -> $afterAdapt")
+        sb.appendLine("SA USB (path=6): ok=$saOk -> EQ=$afterEq, VolNorm=$afterVolNorm")
+        sb.appendLine("G1_RESULT=${if (pass) "PASS" else "FAIL"}")
+        Log.i("NotUappProbe", sb.toString())
+        return sb.toString()
+    }
+}

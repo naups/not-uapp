@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Kinera Celest Ruyi / Realtek USB2.0 Audio (VID=0x0BDA / 3034, PID=0x4BE2 / 19426) -->
+    <usb-device vendor-id="3034" product-id="19426" />
+</resources>
