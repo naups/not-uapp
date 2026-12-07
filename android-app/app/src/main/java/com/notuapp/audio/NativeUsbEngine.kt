@@ -1,13 +1,18 @@
 package com.notuapp.audio
 
 object NativeUsbEngine {
-    init {
+    val isNativeLoaded: Boolean = runCatching {
         System.loadLibrary("notuapp_usb")
-    }
+        true
+    }.getOrDefault(false)
 
     external fun nativeGetUsbSpeed(fd: Int): Int
     external fun nativeConnectKernelDriver(fd: Int, ifno: Int): Int
     external fun nativeStop()
+    external fun nativeSetPaused(paused: Boolean)
+    external fun nativeSeekMs(positionMs: Long)
+    external fun nativeGetPlaybackProgress(): LongArray
+
     external fun nativeRunSineProbe(
         fd: Int,
         endpoint: Int,

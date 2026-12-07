@@ -32,6 +32,10 @@ class UsbAudioSession(private val context: Context) {
         private set
     var currentVolumePercent: Int = 30
         private set
+    var currentVolumeDb: Double? = -46.1
+        private set
+    val connectedDeviceName: String?
+        get() = device?.productName ?: findRuyiDevice()?.productName
 
     fun findRuyiDevice(): UsbDevice? {
         return usbManager.deviceList.values.firstOrNull {
@@ -53,7 +57,7 @@ class UsbAudioSession(private val context: Context) {
     }
 
     @Synchronized
-    fun openAndInspect(): Uac2Topology? {
+    fun openAndInspect(initialVolumeCap: Int = 30): Uac2Topology? {
         val dev = findRuyiDevice() ?: return null
         if (!usbManager.hasPermission(dev)) return null
         if (conn != null && device?.deviceName == dev.deviceName && topology != null) {
@@ -62,7 +66,9 @@ class UsbAudioSession(private val context: Context) {
         close(tryRebind = false)
 
         val c = usbManager.openDevice(dev) ?: return null
-        val speed = NativeUsbEngine.nativeGetUsbSpeed(c.fileDescriptor).let { if (it > 0) it else 3 }
+        val speed = if (NativeUsbEngine.isNativeLoaded) {
+            NativeUsbEngine.nativeGetUsbSpeed(c.fileDescriptor).let { if (it > 0) it else 3 }
+        } else 3
         val parsed = Uac2DescriptorParser.parseAndProbe(c, dev, speed)
 
         val ifaces = (0 until dev.interfaceCount).map { dev.getInterface(it) }
@@ -90,9 +96,9 @@ class UsbAudioSession(private val context: Context) {
         topology = parsed
         SamsungDspController.exclusiveActive = true
 
-        // Apply safe initial 30% hardware volume if Feature Unit supports volume
+        // Apply safe initial hardware volume cap if Feature Unit supports volume
         if (parsed.featureUnitVolWritable) {
-            setVolumePercent(30)
+            setVolumePercent(initialVolumeCap.coerceIn(5, 100))
         }
         return parsed
     }
@@ -189,14 +195,17 @@ class UsbAudioSession(private val context: Context) {
             c.controlTransfer(0x21, 0x01, 0x0100, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, muteBytes, 1, 500)
         }
         Log.i(TAG, "HW Volume $clamped% -> raw=$targetRaw (${targetRaw / 256.0} dB) ret=[ch0=$ch0,ch1=$ch1,ch2=$ch2]")
-        return targetRaw / 256.0
+        currentVolumeDb = targetRaw / 256.0
+        return currentVolumeDb
     }
 
     fun getFd(): Int = conn?.fileDescriptor ?: -1
 
     @Synchronized
     fun close(tryRebind: Boolean): String {
-        NativeUsbEngine.nativeStop()
+        if (NativeUsbEngine.isNativeLoaded) {
+            NativeUsbEngine.nativeStop()
+        }
         val c = conn
         val pb = playbackIface
         val ctl = controlIface
@@ -210,14 +219,14 @@ class UsbAudioSession(private val context: Context) {
                     c.setInterface(zero)
                 }
                 c.releaseInterface(it)
-                if (tryRebind) {
+                if (tryRebind && NativeUsbEngine.isNativeLoaded) {
                     val rc = NativeUsbEngine.nativeConnectKernelDriver(fd, it.id)
                     rebindMsg.append("connect(iface${it.id})=$rc ")
                 }
             }
             ctl?.let {
                 c.releaseInterface(it)
-                if (tryRebind) {
+                if (tryRebind && NativeUsbEngine.isNativeLoaded) {
                     val rc = NativeUsbEngine.nativeConnectKernelDriver(fd, it.id)
                     rebindMsg.append("connect(iface${it.id})=$rc ")
                 }

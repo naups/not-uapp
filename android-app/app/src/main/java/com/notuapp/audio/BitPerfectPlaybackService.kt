@@ -28,7 +28,13 @@ class BitPerfectPlaybackService : Service() {
     private var mediaSession: MediaSessionCompat? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var focusRequest: AudioFocusRequest? = null
+    private var currentTitle: String = "Bit-Perfect USB Direct"
+
     var onVolumeKeyAdjust: ((Int) -> Unit)? = null
+    var onTogglePlayPause: (() -> Unit)? = null
+    var onSkipNext: (() -> Unit)? = null
+    var onSkipPrevious: (() -> Unit)? = null
+    var onStopRequested: (() -> Unit)? = null
 
     override fun onBind(intent: Intent?): IBinder = binder
 
@@ -40,11 +46,42 @@ class BitPerfectPlaybackService : Service() {
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "notuapp:usb_audio")
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_TOGGLE_PAUSE -> onTogglePlayPause?.invoke()
+            ACTION_NEXT -> onSkipNext?.invoke()
+            ACTION_PREV -> onSkipPrevious?.invoke()
+            ACTION_STOP -> onStopRequested?.invoke()
+        }
+        return START_NOT_STICKY
+    }
+
     fun startForegroundPlayback(statusLine: String, initialPercent: Int) {
+        currentTitle = statusLine
         wakeLock?.let { if (!it.isHeld) it.acquire(4 * 60 * 60 * 1000L) }
         requestAudioFocus()
         setupMediaSession(initialPercent)
-        startForeground(NOTIF_ID, buildNotification(statusLine))
+        startForeground(NOTIF_ID, buildNotification(statusLine, isPlaying = true))
+    }
+
+    fun updatePlaybackState(isPlaying: Boolean, positionMs: Long, statusLine: String = currentTitle) {
+        currentTitle = statusLine
+        val state = if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
+        mediaSession?.setPlaybackState(
+            PlaybackStateCompat.Builder()
+                .setActions(
+                    PlaybackStateCompat.ACTION_STOP or
+                        PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                        PlaybackStateCompat.ACTION_PLAY or
+                        PlaybackStateCompat.ACTION_PAUSE or
+                        PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                        PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
+                )
+                .setState(state, positionMs, if (isPlaying) 1f else 0f)
+                .build()
+        )
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(NOTIF_ID, buildNotification(statusLine, isPlaying))
     }
 
     fun stopForegroundPlayback() {
@@ -60,9 +97,37 @@ class BitPerfectPlaybackService : Service() {
     private fun setupMediaSession(initialPercent: Int) {
         mediaSession?.release()
         val session = MediaSessionCompat(this, "NotUappUsbSession")
+        session.setCallback(object : MediaSessionCompat.Callback() {
+            override fun onPlay() {
+                onTogglePlayPause?.invoke()
+            }
+
+            override fun onPause() {
+                onTogglePlayPause?.invoke()
+            }
+
+            override fun onSkipToNext() {
+                onSkipNext?.invoke()
+            }
+
+            override fun onSkipToPrevious() {
+                onSkipPrevious?.invoke()
+            }
+
+            override fun onStop() {
+                onStopRequested?.invoke()
+            }
+        })
         session.setPlaybackState(
             PlaybackStateCompat.Builder()
-                .setActions(PlaybackStateCompat.ACTION_STOP or PlaybackStateCompat.ACTION_PLAY_PAUSE)
+                .setActions(
+                    PlaybackStateCompat.ACTION_STOP or
+                        PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                        PlaybackStateCompat.ACTION_PLAY or
+                        PlaybackStateCompat.ACTION_PAUSE or
+                        PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                        PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
+                )
                 .setState(PlaybackStateCompat.STATE_PLAYING, 0L, 1f)
                 .build()
         )
@@ -104,17 +169,35 @@ class BitPerfectPlaybackService : Service() {
         }
     }
 
-    private fun buildNotification(text: String): Notification {
+    private fun serviceActionPendingIntent(action: String, reqCode: Int): PendingIntent {
+        val intent = Intent(this, BitPerfectPlaybackService::class.java).setAction(action)
+        val flags = if (Build.VERSION.SDK_INT >= 31) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        return PendingIntent.getService(this, reqCode, intent, flags)
+    }
+
+    private fun buildNotification(text: String, isPlaying: Boolean): Notification {
         val pi = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
             if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_IMMUTABLE else 0
         )
+        val playPauseIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+        val playPauseLabel = if (isPlaying) "Pause" else "Play"
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("not-uapp Direct USB")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(playPauseIcon)
             .setContentIntent(pi)
-            .setOngoing(true)
+            .addAction(android.R.drawable.ic_media_previous, "Prev", serviceActionPendingIntent(ACTION_PREV, 1))
+            .addAction(playPauseIcon, playPauseLabel, serviceActionPendingIntent(ACTION_TOGGLE_PAUSE, 2))
+            .addAction(android.R.drawable.ic_media_next, "Next", serviceActionPendingIntent(ACTION_NEXT, 3))
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", serviceActionPendingIntent(ACTION_STOP, 4))
+            .setOngoing(isPlaying)
             .build()
     }
 
@@ -127,5 +210,9 @@ class BitPerfectPlaybackService : Service() {
     companion object {
         private const val CHANNEL_ID = "notuapp_usb_playback"
         private const val NOTIF_ID = 101
+        private const val ACTION_TOGGLE_PAUSE = "com.notuapp.audio.ACTION_TOGGLE_PAUSE"
+        private const val ACTION_NEXT = "com.notuapp.audio.ACTION_NEXT"
+        private const val ACTION_PREV = "com.notuapp.audio.ACTION_PREV"
+        private const val ACTION_STOP = "com.notuapp.audio.ACTION_STOP"
     }
 }

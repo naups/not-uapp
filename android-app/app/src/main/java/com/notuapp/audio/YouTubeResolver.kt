@@ -10,24 +10,44 @@ import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.StreamInfo
+import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 data class ResolvedYouTubeAudio(
     val title: String,
+    val uploader: String,
+    val sourceUrl: String,
     val streamUrl: String,
     val itag: Int,
     val codec: String,
     val bitrateKbps: Int,
     val mimeType: String,
-    val expectedSampleRate: Int
+    val expectedSampleRate: Int,
+    val durationMs: Long
+)
+
+data class YouTubeTrackItem(
+    val title: String,
+    val uploader: String,
+    val url: String,
+    val durationMs: Long
+)
+
+data class ResolvedYouTubePlaylist(
+    val title: String,
+    val uploader: String,
+    val url: String,
+    val items: List<YouTubeTrackItem>
 )
 
 object YouTubeResolver {
     private const val TAG = "NotUappYt"
     private val URL_REGEX = Regex("https?://\\S+")
+
     @Volatile
     private var initialized = false
 
@@ -83,7 +103,51 @@ object YouTubeResolver {
         return URL_REGEX.find(text)?.value?.trimEnd('.', ',', ')', ']')
     }
 
-    fun resolve(sharedText: String): ResolvedYouTubeAudio {
+    fun isPlaylistUrl(rawInput: String?): Boolean {
+        val url = extractUrl(rawInput) ?: return false
+        return url.contains("/playlist?", ignoreCase = true) ||
+            (url.contains("list=", ignoreCase = true) && !url.contains("watch?v=", ignoreCase = true))
+    }
+
+    fun resolvePlaylist(sharedText: String, maxItems: Int = 60): ResolvedYouTubePlaylist {
+        ensureInit()
+        val url = extractUrl(sharedText)
+            ?: throw IllegalArgumentException("No valid http/https URL in text")
+        val info = PlaylistInfo.getInfo(ServiceList.YouTube, url)
+        val collected = mutableListOf<YouTubeTrackItem>()
+
+        fun appendItems(items: List<StreamInfoItem>) {
+            for (item in items) {
+                if (collected.size >= maxItems) break
+                val itemUrl = item.url ?: continue
+                collected.add(
+                    YouTubeTrackItem(
+                        title = item.name ?: "YouTube Track",
+                        uploader = item.uploaderName ?: info.uploaderName ?: "YouTube",
+                        url = itemUrl,
+                        durationMs = if (item.duration > 0) item.duration * 1000L else 0L
+                    )
+                )
+            }
+        }
+
+        appendItems(info.relatedItems.orEmpty())
+        var nextPage = info.nextPage
+        while (nextPage != null && collected.size < maxItems) {
+            val page = PlaylistInfo.getMoreItems(ServiceList.YouTube, info.url, nextPage)
+            appendItems(page.items.orEmpty())
+            nextPage = page.nextPage
+        }
+
+        return ResolvedYouTubePlaylist(
+            title = info.name ?: "YouTube Playlist",
+            uploader = info.uploaderName ?: "YouTube",
+            url = info.url ?: url,
+            items = collected
+        )
+    }
+
+    fun resolve(sharedText: String, preferOpus48k: Boolean = true): ResolvedYouTubeAudio {
         ensureInit()
         val url = extractUrl(sharedText)
             ?: throw IllegalArgumentException("No valid http/https URL in text")
@@ -93,7 +157,7 @@ object YouTubeResolver {
             throw IOException("No progressive URL audio streams returned for $url")
         }
 
-        val chosen = pickBestStream(candidates)
+        val chosen = pickBestStream(candidates, preferOpus48k)
         val fmt = chosen.format
         val codec = chosen.codec ?: fmt?.name ?: "unknown"
         val isOpus = chosen.itag == 251 ||
@@ -103,31 +167,44 @@ object YouTubeResolver {
         val expectedRate = if (isOpus) 48000 else 44100
         val mime = fmt?.mimeType ?: if (isOpus) "audio/webm" else "audio/mp4"
 
-        Log.i(
-            TAG,
-            "YT_RESOLVED itag=${chosen.itag} codec=$codec bitrate=${chosen.averageBitrate}kbps mime=$mime expectedRate=$expectedRate title=${info.name}"
-        )
+        runCatching {
+            Log.i(
+                TAG,
+                "YT_RESOLVED itag=${chosen.itag} codec=$codec bitrate=${chosen.averageBitrate}kbps mime=$mime expectedRate=$expectedRate title=${info.name}"
+            )
+        }
         return ResolvedYouTubeAudio(
             title = info.name ?: "YouTube Audio",
+            uploader = info.uploaderName ?: "YouTube",
+            sourceUrl = url,
             streamUrl = chosen.content,
             itag = chosen.itag,
             codec = codec,
             bitrateKbps = chosen.averageBitrate,
             mimeType = mime,
-            expectedSampleRate = expectedRate
+            expectedSampleRate = expectedRate,
+            durationMs = if (info.duration > 0) info.duration * 1000L else 0L
         )
     }
 
-    private fun pickBestStream(streams: List<AudioStream>): AudioStream {
-        return streams.firstOrNull { it.itag == 251 }
-            ?: streams.filter {
-                it.format == MediaFormat.WEBMA_OPUS ||
-                    it.format == MediaFormat.OPUS ||
-                    (it.codec?.contains("opus", ignoreCase = true) == true)
-            }.maxByOrNull { it.averageBitrate }
-            ?: streams.firstOrNull { it.itag == 140 }
-            ?: streams.filter { it.format == MediaFormat.M4A }
-                .maxByOrNull { it.averageBitrate }
-            ?: streams.maxBy { it.averageBitrate }
+    internal fun pickBestStream(streams: List<AudioStream>, preferOpus48k: Boolean = true): AudioStream {
+        return if (preferOpus48k) {
+            streams.firstOrNull { it.itag == 251 }
+                ?: streams.filter {
+                    it.format == MediaFormat.WEBMA_OPUS ||
+                        it.format == MediaFormat.OPUS ||
+                        (it.codec?.contains("opus", ignoreCase = true) == true)
+                }.maxByOrNull { it.averageBitrate }
+                ?: streams.firstOrNull { it.itag == 140 }
+                ?: streams.filter { it.format == MediaFormat.M4A }
+                    .maxByOrNull { it.averageBitrate }
+                ?: streams.maxBy { it.averageBitrate }
+        } else {
+            streams.firstOrNull { it.itag == 140 }
+                ?: streams.filter { it.format == MediaFormat.M4A }
+                    .maxByOrNull { it.averageBitrate }
+                ?: streams.firstOrNull { it.itag == 251 }
+                ?: streams.maxBy { it.averageBitrate }
+        }
     }
 }

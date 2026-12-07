@@ -184,7 +184,11 @@ struct UsbEngine {
 
     std::atomic<bool> running{false};
     std::atomic<bool> stopReq{false};
+    std::atomic<bool> paused{false};
     std::atomic<bool> eofFlag{false};
+    std::atomic<int64_t> pendingSeekFrame{-1};
+    std::atomic<uint64_t> playbackBaseFrame{0};
+    std::atomic<uint64_t> framesPlayedSinceBase{0};
     std::atomic<uint64_t> urbsSubmitted{0};
     std::atomic<uint64_t> urbErrors{0};
     std::atomic<uint64_t> underruns{0};
@@ -216,12 +220,20 @@ struct UsbEngine {
         ringAvail = 0;
     }
 
+    void clearRing() {
+        std::lock_guard<std::mutex> lk(mu);
+        ringRead = 0;
+        ringWrite = 0;
+        ringAvail = 0;
+        cv.notify_all();
+    }
+
     size_t pushRing(const uint8_t* data, size_t len) {
         size_t offset = 0;
-        while (offset < len && !stopReq.load()) {
+        while (offset < len && !stopReq.load() && pendingSeekFrame.load() < 0) {
             std::unique_lock<std::mutex> lk(mu);
-            cv.wait(lk, [&] { return (ringCap - ringAvail) > 0 || stopReq.load(); });
-            if (stopReq.load()) break;
+            cv.wait(lk, [&] { return (ringCap - ringAvail) > 0 || stopReq.load() || pendingSeekFrame.load() >= 0; });
+            if (stopReq.load() || pendingSeekFrame.load() >= 0) break;
             size_t freeSpace = ringCap - ringAvail;
             size_t chunk = std::min(len - offset, freeSpace);
             size_t first = std::min(chunk, ringCap - ringWrite);
@@ -311,7 +323,9 @@ struct UsbEngine {
                 pktFramesSum += f;
             }
 
-            if (forceSilence) {
+            const bool emitSilence = forceSilence || paused.load();
+            bool consumedAudio = false;
+            if (emitSilence) {
                 memset(slot.buf, 0, totalBytes);
             } else {
                 size_t got = popRingExact(slot.buf, totalBytes);
@@ -322,6 +336,7 @@ struct UsbEngine {
                     }
                 } else {
                     startAudioCounted = true;
+                    consumedAudio = true;
                     hashUsbBytes(slot.buf, totalBytes);
                 }
             }
@@ -346,9 +361,12 @@ struct UsbEngine {
             slot.inFlight = true;
             inFlight++;
             urbsSubmitted.fetch_add(1);
-            if (!forceSilence) {
+            if (!emitSilence) {
                 localFrames += pktFramesSum;
                 framesSubmitted.store(localFrames);
+                if (consumedAudio) {
+                    framesPlayedSinceBase.fetch_add(pktFramesSum);
+                }
             }
             return true;
         };
@@ -360,7 +378,7 @@ struct UsbEngine {
 
         while (!stopReq.load() && inFlight > 0) {
             if (stopAfterFrames > 0 && localFrames >= stopAfterFrames) break;
-            if (eofFlag.load()) {
+            if (eofFlag.load() && !paused.load()) {
                 std::lock_guard<std::mutex> lk(mu);
                 if (ringAvail < (size_t)frameBytes * 64) break;
             }
@@ -449,6 +467,8 @@ struct UsbEngine {
 
     void stopAll() {
         stopReq.store(true);
+        paused.store(false);
+        pendingSeekFrame.store(-1);
         cv.notify_all();
         if (fileThread.joinable()) fileThread.join();
         if (pumpThread.joinable()) pumpThread.join();
@@ -542,7 +562,12 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeRunSineProbe(
     gEngine.urbErrors.store(0);
     gEngine.underruns.store(0);
     gEngine.framesSubmitted.store(0);
+    gEngine.playbackBaseFrame.store(0);
+    gEngine.framesPlayedSinceBase.store(0);
+    gEngine.totalSrcFrames.store(0);
     gEngine.stopReq.store(false);
+    gEngine.paused.store(false);
+    gEngine.pendingSeekFrame.store(-1);
     gEngine.eofFlag.store(false);
 
     uint64_t totalFrames = (uint64_t)sampleRate * (uint64_t)durationMs / 1000ULL;
@@ -651,9 +676,14 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeStartFilePlayback(
     gEngine.urbErrors.store(0);
     gEngine.underruns.store(0);
     gEngine.framesSubmitted.store(0);
+    gEngine.playbackBaseFrame.store(0);
+    gEngine.framesPlayedSinceBase.store(0);
     gEngine.decodedFrames.store(0);
+    gEngine.totalSrcFrames.store(0);
     gEngine.srcBitsPerSample.store(srcBits);
     gEngine.stopReq.store(false);
+    gEngine.paused.store(false);
+    gEngine.pendingSeekFrame.store(-1);
     gEngine.eofFlag.store(false);
 
     uint64_t hashLimit = (uint64_t)sampleRate * 30ULL * 2ULL * (uint64_t)usbSubslotBytes;
@@ -675,6 +705,16 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeStartFilePlayback(
             if (drwav_init(&wav, fdReadCb, wavSeekCb, wavTellCb, &reader, nullptr)) {
                 gEngine.totalSrcFrames.store(wav.totalPCMFrameCount);
                 while (!gEngine.stopReq.load()) {
+                    int64_t seekTo = gEngine.pendingSeekFrame.exchange(-1);
+                    if (seekTo >= 0) {
+                        uint64_t clamped = (uint64_t)std::min<int64_t>(seekTo, (int64_t)wav.totalPCMFrameCount);
+                        if (drwav_seek_to_pcm_frame(&wav, clamped)) {
+                            gEngine.clearRing();
+                            gEngine.playbackBaseFrame.store(clamped);
+                            gEngine.framesPlayedSinceBase.store(0);
+                            gEngine.decodedFrames.store(clamped);
+                        }
+                    }
                     if (srcBits == 16) {
                         drwav_uint64 n = drwav_read_pcm_frames_s16(&wav, 2048, s16Buf.data());
                         if (n == 0) break;
@@ -708,6 +748,16 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeStartFilePlayback(
             if (flac) {
                 gEngine.totalSrcFrames.store(flac->totalPCMFrameCount);
                 while (!gEngine.stopReq.load()) {
+                    int64_t seekTo = gEngine.pendingSeekFrame.exchange(-1);
+                    if (seekTo >= 0) {
+                        uint64_t clamped = (uint64_t)std::min<int64_t>(seekTo, (int64_t)flac->totalPCMFrameCount);
+                        if (drflac_seek_to_pcm_frame(flac, clamped)) {
+                            gEngine.clearRing();
+                            gEngine.playbackBaseFrame.store(clamped);
+                            gEngine.framesPlayedSinceBase.store(0);
+                            gEngine.decodedFrames.store(clamped);
+                        }
+                    }
                     if (srcBits == 16) {
                         drflac_uint64 n = drflac_read_pcm_frames_s16(flac, 2048, s16Buf.data());
                         if (n == 0) break;
@@ -763,7 +813,12 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeStartPcmStream(
     gEngine.urbErrors.store(0);
     gEngine.underruns.store(0);
     gEngine.framesSubmitted.store(0);
+    gEngine.playbackBaseFrame.store(0);
+    gEngine.framesPlayedSinceBase.store(0);
+    gEngine.totalSrcFrames.store(0);
     gEngine.stopReq.store(false);
+    gEngine.paused.store(false);
+    gEngine.pendingSeekFrame.store(-1);
     gEngine.eofFlag.store(false);
 
     uint64_t hashLimit = (uint64_t)sampleRate * 30ULL * 2ULL * (uint64_t)usbSubslotBytes;
@@ -790,6 +845,37 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeWritePcmBytes(
 JNIEXPORT void JNICALL
 Java_com_notuapp_audio_NativeUsbEngine_nativeMarkPcmEof(JNIEnv*, jobject) {
     gEngine.eofFlag.store(true);
+}
+
+JNIEXPORT void JNICALL
+Java_com_notuapp_audio_NativeUsbEngine_nativeSetPaused(JNIEnv*, jobject, jboolean isPaused) {
+    gEngine.paused.store(isPaused == JNI_TRUE);
+    gEngine.cv.notify_all();
+}
+
+JNIEXPORT void JNICALL
+Java_com_notuapp_audio_NativeUsbEngine_nativeSeekMs(JNIEnv*, jobject, jlong positionMs) {
+    if (!gEngine.running.load() || gEngine.sampleRate <= 0) return;
+    int64_t clampedMs = positionMs < 0 ? 0 : (int64_t)positionMs;
+    int64_t targetFrame = (clampedMs * (int64_t)gEngine.sampleRate) / 1000LL;
+    gEngine.pendingSeekFrame.store(targetFrame);
+    gEngine.cv.notify_all();
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_com_notuapp_audio_NativeUsbEngine_nativeGetPlaybackProgress(JNIEnv* env, jobject) {
+    int sr = gEngine.sampleRate > 0 ? gEngine.sampleRate : 48000;
+    uint64_t curFrame = gEngine.playbackBaseFrame.load() + gEngine.framesPlayedSinceBase.load();
+    uint64_t totFrames = gEngine.totalSrcFrames.load();
+    if (totFrames > 0 && curFrame > totFrames) curFrame = totFrames;
+    jlong posMs = (jlong)((curFrame * 1000ULL) / (uint64_t)sr);
+    jlong durMs = (jlong)((totFrames * 1000ULL) / (uint64_t)sr);
+    jlong pausedFlag = gEngine.paused.load() ? 1L : 0L;
+    jlong runningFlag = gEngine.running.load() ? 1L : 0L;
+    jlong arr[4] = {posMs, durMs, pausedFlag, runningFlag};
+    jlongArray out = env->NewLongArray(4);
+    env->SetLongArrayRegion(out, 0, 4, arr);
+    return out;
 }
 
 JNIEXPORT jstring JNICALL

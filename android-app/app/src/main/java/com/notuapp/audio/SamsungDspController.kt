@@ -5,6 +5,14 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 
+data class SamsungDspSnapshot(
+    val adaptSoundEnabled: Boolean = false,
+    val adaptPresetName: String = "Off (USB Clean)",
+    val equalizerPresetIndex: Int = 0,
+    val volumeNormalizationEnabled: Boolean = false,
+    val providerReachable: Boolean = false
+)
+
 object SamsungDspController {
     private const val TAG = "NotUappDsp"
     private val SA_URI: Uri = Uri.parse("content://com.sec.android.app.soundalive.compatibility.SAContentProvider")
@@ -23,6 +31,29 @@ object SamsungDspController {
             Log.w(TAG, "query($col) failed: ${e.message}")
             null
         }
+    }
+
+    fun readSnapshot(ctx: Context): SamsungDspSnapshot {
+        val adapt = queryColumn(ctx, ADAPT_URI, "ADAPT_SOUND_SWITCH")
+        val presetName = queryColumn(ctx, ADAPT_URI, "ADAPT_SOUND_PRESET_NAME")
+        val eq = queryColumn(ctx, SA_URI, "EQUALIZER_PRESET_INDEX")
+        val volNorm = queryColumn(ctx, SA_URI, "VOLUME_NORMALIZATION_EFFECT")
+        val reachable = adapt != null || eq != null || volNorm != null
+        return SamsungDspSnapshot(
+            adaptSoundEnabled = adapt == "true",
+            adaptPresetName = presetName ?: if (adapt == "true") "Under 30 years old" else "Off (no boost)",
+            equalizerPresetIndex = eq?.toIntOrNull() ?: 0,
+            volumeNormalizationEnabled = volNorm == "1",
+            providerReachable = reachable
+        )
+    }
+
+    fun setEqualizerPreset(ctx: Context, audioPath: Int, presetIndex: Int): Boolean {
+        val saValues = ContentValues().apply {
+            put("AUDIO_PATH", audioPath)
+            put("EQUALIZER_PRESET_INDEX", presetIndex)
+        }
+        return insertWithRetry(ctx, SA_URI, saValues, null, null, null)
     }
 
     private fun insertWithRetry(
@@ -75,8 +106,8 @@ object SamsungDspController {
         return msg
     }
 
-    fun restoreEverydayDsp(ctx: Context): String {
-        if (exclusiveActive) {
+    fun restoreEverydayDsp(ctx: Context, force: Boolean = false): String {
+        if (exclusiveActive && !force) {
             Log.i(TAG, "Skip restoreEverydayDsp because exclusiveActive=true")
             return "SKIPPED_EXCLUSIVE_ACTIVE"
         }
@@ -84,8 +115,14 @@ object SamsungDspController {
             put("ADAPT_SOUND_SWITCH", true)
         }
         val adaptOk = insertWithRetry(ctx, ADAPT_URI, adaptValues, ADAPT_URI, "ADAPT_SOUND_SWITCH", "true")
+        val saValues = ContentValues().apply {
+            put("AUDIO_PATH", 0)
+            put("EQUALIZER_PRESET_INDEX", 1)
+            put("VOLUME_NORMALIZATION_EFFECT", 1)
+        }
+        val saOk = insertWithRetry(ctx, SA_URI, saValues, null, null, null)
         val presetName = queryColumn(ctx, ADAPT_URI, "ADAPT_SOUND_PRESET_NAME")
-        val msg = "EVERYDAY_RESTORE adaptOk=$adaptOk preset=$presetName"
+        val msg = "EVERYDAY_RESTORE adaptOk=$adaptOk saOk=$saOk preset=$presetName"
         Log.i(TAG, msg)
         return msg
     }

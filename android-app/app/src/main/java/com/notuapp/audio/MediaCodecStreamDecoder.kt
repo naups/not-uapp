@@ -10,6 +10,7 @@ import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
@@ -22,10 +23,28 @@ class MediaCodecStreamDecoder {
 
     @Volatile
     private var stopped = false
+
+    @Volatile
+    private var paused = false
+
+    private val pendingSeekMs = AtomicLong(-1L)
     private var worker: Thread? = null
+
+    fun setPaused(isPaused: Boolean) {
+        paused = isPaused
+        if (NativeUsbEngine.isNativeLoaded) {
+            NativeUsbEngine.nativeSetPaused(isPaused)
+        }
+    }
+
+    fun seekToMs(positionMs: Long) {
+        pendingSeekMs.set(positionMs.coerceAtLeast(0L))
+    }
 
     fun stop() {
         stopped = true
+        paused = false
+        pendingSeekMs.set(-1L)
         worker?.interrupt()
         worker?.join(2000)
         worker = null
@@ -34,17 +53,22 @@ class MediaCodecStreamDecoder {
     fun start(
         streamUrl: String,
         session: UsbAudioSession,
-        onStarted: (rate: Int, bits: Int, alt: AltFormatInfo) -> Unit,
+        onStarted: (rate: Int, bits: Int, alt: AltFormatInfo, durationMs: Long) -> Unit,
+        onProgress: (positionMs: Long, durationMs: Long) -> Unit = { _, _ -> },
+        onCompleted: () -> Unit = {},
         onLog: (String) -> Unit,
         onError: (String) -> Unit
     ) {
         stop()
         stopped = false
+        paused = false
+        pendingSeekMs.set(-1L)
         worker = thread(start = true, name = "NotUappYtDec") {
             var extractor: MediaExtractor? = null
             var codec: MediaCodec? = null
             var source: HttpRangeDataSource? = null
             var nativeStarted = false
+            var completedNaturally = false
             try {
                 val top = session.openAndInspect()
                 if (top == null) {
@@ -72,6 +96,10 @@ class MediaCodecStreamDecoder {
                 }
 
                 extractor.selectTrack(audioTrack)
+                val durationMs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                    trackFormat.getLong(MediaFormat.KEY_DURATION) / 1000L
+                } else 0L
+
                 val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: "audio/mp4a-latm"
                 if (mime.contains("mp4a", ignoreCase = true) || mime.contains("aac", ignoreCase = true)) {
                     trackFormat.setInteger(MediaFormat.KEY_AAC_DRC_EFFECT_TYPE, -1)
@@ -117,14 +145,33 @@ class MediaCodecStreamDecoder {
                         "YT_STREAM_STARTED mime=$mime rate=$outRate ch=$outCh enc=$outEnc alt=${alt.altSetting} subslot=${alt.subslotSize}"
                     )
                     onLog("YT stream started: $mime @ ${outRate}Hz/16b via iface=${alt.ifaceId} alt=${alt.altSetting} subslot=${alt.subslotSize}B")
-                    onStarted(outRate, 16, alt)
+                    onStarted(outRate, 16, alt, durationMs)
                 }
 
                 val info = MediaCodec.BufferInfo()
                 var sawInputEof = false
                 var sawOutputEof = false
+                var lastProgressEmitMs = 0L
 
                 while (!stopped && !sawOutputEof) {
+                    val seekTarget = pendingSeekMs.getAndSet(-1L)
+                    if (seekTarget >= 0L) {
+                        extractor.seekTo(seekTarget * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                        codec.flush()
+                        sawInputEof = false
+                        sawOutputEof = false
+                        onProgress(seekTarget, durationMs)
+                    }
+
+                    if (paused) {
+                        try {
+                            Thread.sleep(40)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+
                     if (!sawInputEof) {
                         val inIdx = codec.dequeueInputBuffer(10_000)
                         if (inIdx >= 0) {
@@ -162,10 +209,16 @@ class MediaCodecStreamDecoder {
                                 val stereo16 = normalizeToStereo16Le(raw, curChannels, curPcmEnc)
                                 val w = NativeUsbEngine.nativeWritePcmBytes(stereo16, 0, stereo16.size)
                                 if (w < 0) stopped = true
+                                val posMs = info.presentationTimeUs / 1000L
+                                if (posMs - lastProgressEmitMs >= 300L || posMs < lastProgressEmitMs) {
+                                    lastProgressEmitMs = posMs
+                                    onProgress(posMs, durationMs)
+                                }
                             }
                             codec.releaseOutputBuffer(outIdx, false)
                             if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                                 sawOutputEof = true
+                                completedNaturally = true
                             }
                         }
                     }
@@ -176,18 +229,21 @@ class MediaCodecStreamDecoder {
                     onError("${e.javaClass.simpleName}: ${e.message}")
                 }
             } finally {
-                if (nativeStarted) {
+                if (nativeStarted && NativeUsbEngine.isNativeLoaded) {
                     NativeUsbEngine.nativeMarkPcmEof()
                 }
                 runCatching { codec?.stop() }
                 runCatching { codec?.release() }
                 runCatching { extractor?.release() }
                 runCatching { source?.close() }
+                if (completedNaturally && !stopped) {
+                    onCompleted()
+                }
             }
         }
     }
 
-    private fun normalizeToStereo16Le(raw: ByteArray, channels: Int, pcmEncoding: Int): ByteArray {
+    internal fun normalizeToStereo16Le(raw: ByteArray, channels: Int, pcmEncoding: Int): ByteArray {
         if (pcmEncoding == AudioFormat.ENCODING_PCM_16BIT && channels == 2) return raw
         if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
             val floatSamples = raw.size / 4

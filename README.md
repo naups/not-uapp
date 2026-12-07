@@ -1,6 +1,6 @@
-# not-uapp: Samsung M15 5G + Kinera Celest Ruyi Bit-Perfect USB Audio & Dual-Profile DSP
+# not-uapp `v0.1` (`alpha`): Bit-Perfect USB DAC Player & Samsung Dual-Profile DSP
 
-Dual-profile Samsung audio manager and direct userspace `usbdevfs` bit-perfect USB DAC player (`com.notuapp.audio`) for **Samsung Galaxy M15 5G** (`SM-M156B`, Android 16 / One UI 8.5, MediaTek `mt6835`, non-rooted) + **Kinera Celest Ruyi** (`Realtek USB2.0 Audio`, `VID=0x0BDA`, `PID=0x4BE2`).
+Dual-profile Samsung audio manager and direct userspace `usbdevfs` bit-perfect USB DAC player (`com.notuapp.audio`) with a live 3-theme **Jetpack Compose Material 3** mobile UI for **Samsung Galaxy M15 5G** (`SM-M156B`, Android 16 / One UI 8.5, MediaTek `mt6835`, non-rooted) + **Kinera Celest Ruyi** (`Realtek USB2.0 Audio`, `VID=0x0BDA`, `PID=0x4BE2`).
 
 ---
 
@@ -12,12 +12,19 @@ Dual-profile Samsung audio manager and direct userspace `usbdevfs` bit-perfect U
 | **Everyday Speaker / Bluetooth (`AUDIO_PATH=0 / 2`)** | `USB_DEVICE_DETACHED` (when session inactive) / `verify-dac.ps1 -RestoreEveryday` | `EQUALIZER_PRESET_INDEX=1` (Bass Boost), `VOLUME_NORMALIZATION_EFFECT=1`, `ADAPT_SOUND_SWITCH=true` (Preset `1` = Under 30 years old, `Gain 5,5,5,5,5,20,5,5,5,5,5,20`) | Standard Samsung speaker/BT pipeline (`Dolby_FX EN: 1, Profile: 9`, `SA-Action EQ: [0 0 5 4 0 -1 -1 -1 -1]`). |
 
 ### Key Technical Pieces (`android-app/`)
+- **Jetpack Compose Multi-Theme UI (`android-app/app/src/main/java/com/notuapp/audio/ui/`)**:
+  - **4 Tabs**: `Player`, `Library & YouTube`, `DAC & DSP`, and `Settings` (with collapsible **Advanced USB Debug** drawer for `G1–G5` probes and live diagnostic console).
+  - **3 Live Switchable Themes** persisted via Jetpack Preferences DataStore (`AppPreferencesRepository`):
+    1. **Material 3 Expressive (Android 16)** — berry-plum Now Playing canvas, deep navy Library/DAC/Settings, interactive wavy sine-wave scrubber, giant pastel squircle Play/Pause, vertical pastel 5-band PEQ bars.
+    2. **Midnight Violet Wave** — twilight indigo gradient with calm muted slate-violet accents (`#524B7A` / `#9E97C2`), pure white circular Play button above vertical audio waveform scrubber, floating frosted pill bottom dock.
+    3. **Samsung One UI 8.5 Native** — pure AMOLED black (`#000000`), `26 dp` squircle grouped lists (`#171719`), Samsung Blue (`#3E8BFF`) switches/radio rings, 10-step dotted hardware DAC volume slider, floating translucent capsule bottom tab bar.
+  - **Signal Path Verification Sheet**: Tappable DAC pill opens a 5-stage pipeline sheet displaying live SHA-256 bit-exact proof (`dec == usb`), URB errors, underruns, and 24-bit LSB preservation.
 - **Userspace `usbdevfs` Engine ([usb_audio_engine.cpp](android-app/app/src/main/cpp/usb_audio_engine.cpp))**:
   - Claims UAC2 Control (`iface=0`) and Headphone AudioStreaming (`iface=2`, `epOut=0x07`), skipping Microphone (`iface=1`, `0x81`).
-  - Uses 16-URB `USBDEVFS_URB_TYPE_ISO` | `USBDEVFS_URB_ISO_ASAP` pipeline (`POLLOUT` + `USBDEVFS_REAPURBNDELAY`), drains in-flight URBs before `setInterface(0)`, locks clock via UAC2 `SET_CUR`/`GET_CUR`, and configures `UsbDeviceConnection.setInterface()` in Java for xHCI bandwidth allocation.
+  - Uses 16-URB `USBDEVFS_URB_TYPE_ISO` | `USBDEVFS_URB_ISO_ASAP` pipeline (`POLLOUT` + `USBDEVFS_REAPURBNDELAY`), drains in-flight URBs before `setInterface(0)`, locks clock via UAC2 `SET_CUR`/`GET_CUR`, supports **Pause/Resume** (retaining USB clock lock) and **Seek** (`drflac_seek_to_pcm_frame` / `drwav_seek_to_pcm_frame`) with live progress telemetry.
   - Built with 16 KB ELF page alignment (`ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`, `-Wl,-z,max-page-size=16384`, `-Wl,-z,common-page-size=16384`, `useLegacyPackaging = false`, `pageSizeCompat=0` verified on Android 16).
-- **Local FLAC/WAV ([decoders.c](android-app/app/src/main/cpp/decoders.c))**: Pure-integer `dr_flac` & `dr_wav` decoding (16/24/32-bit integer) without Android `MediaCodec` float rounding.
-- **YouTube Share ([YouTubeResolver.kt](android-app/app/src/main/java/com/notuapp/audio/YouTubeResolver.kt), [MediaCodecStreamDecoder.kt](android-app/app/src/main/java/com/notuapp/audio/MediaCodecStreamDecoder.kt))**: `ACTION_SEND` (`text/plain`) + `NewPipeExtractor v0.26.4` (prefers `itag 251` Opus @ 48 kHz, fallback `itag 140` AAC @ 44.1 kHz with DRC off), streamed directly via `MediaExtractor`/`MediaCodec` into `usbdevfs` (`0` tracks in `AudioFlinger`).
+- **Local Library & FLAC/WAV ([LocalLibraryScanner.kt](android-app/app/src/main/java/com/notuapp/audio/LocalLibraryScanner.kt), [decoders.c](android-app/app/src/main/cpp/decoders.c))**: `MediaStore.Audio.Media` auto-scan prioritizing lossless FLAC/WAV + SAF `OpenDocument` fallback, pure-integer `dr_flac` & `dr_wav` decoding (16/24/32-bit integer) without Android `MediaCodec` float rounding.
+- **YouTube Video & Playlist Share ([YouTubeResolver.kt](android-app/app/src/main/java/com/notuapp/audio/YouTubeResolver.kt), [MediaCodecStreamDecoder.kt](android-app/app/src/main/java/com/notuapp/audio/MediaCodecStreamDecoder.kt))**: `ACTION_SEND` (`text/plain`) + `NewPipeExtractor v0.26.4` single-video and `PlaylistInfo` queue scanning (prefers `itag 251` Opus @ 48 kHz, fallback `itag 140` AAC @ 44.1 kHz with DRC off), streamed directly via `MediaExtractor`/`MediaCodec` into `usbdevfs` (`0` tracks in `AudioFlinger`).
 
 ---
 
@@ -37,7 +44,7 @@ Dual-profile Samsung audio manager and direct userspace `usbdevfs` bit-perfect U
 | **Android NDK** | `27.3.13750724` (`arm64-v8a`, `ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`, `-Wl,-z,max-page-size=16384`, `-Wl,-z,common-page-size=16384`) |
 | **CMake** | `3.22.1` |
 | **Android Platform-Tools (`adb`)** | `37.0.3` |
-| **App Dependencies** | `com.android.tools:desugar_jdk_libs_nio:2.1.5`, `com.github.teamnewpipe:NewPipeExtractor:v0.26.4` (JitPack), `com.squareup.okhttp3:okhttp:4.12.0`, `androidx.core:core-ktx:1.15.0`, `androidx.appcompat:appcompat:1.7.0`, `androidx.media:media:1.7.0`, bundled `dr_flac.h` & `dr_wav.h` |
+| **App Dependencies** | `androidx.compose:compose-bom:2025.05.00` (`material3`, `material-icons-extended`), `androidx.activity:activity-compose:1.10.1`, `androidx.lifecycle:lifecycle-runtime-compose:2.9.0`, `androidx.datastore:datastore-preferences:1.1.4`, `kotlinx-coroutines-android:1.10.1`, `com.android.tools:desugar_jdk_libs_nio:2.1.5`, `com.github.teamnewpipe:NewPipeExtractor:v0.26.4` (JitPack), `com.squareup.okhttp3:okhttp:4.12.0`, `androidx.core:core-ktx:1.15.0`, `androidx.appcompat:appcompat:1.7.0`, `androidx.media:media:1.7.0`, bundled `dr_flac.h` & `dr_wav.h`, test harness `org.robolectric:robolectric:4.15.1` + `androidx.compose.ui:ui-test-junit4` |
 
 ### 1) Install Required Android SDK Packages
 
@@ -93,6 +100,7 @@ adb shell dumpsys package com.notuapp.audio | Select-String -Pattern 'pageSizeCo
 
 | Gate / Test | Status | Observed Evidence |
 | :--- | :---: | :--- |
+| **v0.1 Alpha UI & Verification Suite** | **PASS** | `gradle testDebugUnitTest` (8/8 tests green on Robolectric SDK 35 `390×844`: live 3-theme switcher + DataStore persistence, Player Pause/Resume/Seek/HW Vol/Signal Path/Rebind, YouTube playlist queue, DAC & DSP dual-profile + collapsible G1–G5 debug console); `assembleDebug` + `assembleRelease` + `lintVitalRelease` clean; `llvm-readelf -l` all `LOAD` segments `0x4000`; `zipalign -c -P 16` exit `0` on both APKs. |
 | **Gate T2** (Build & 16 KB Compat) | **PASS** | `app-debug.apk` compiles with `lib/arm64-v8a/libnotuapp_usb.so`; `llvm-readelf -l` all `LOAD` segments `0x4000`; `zipalign -c -P 16` exit `0`; device `pageSizeCompat=0`. |
 | **Gate G1** (Samsung Provider Control) | **PASS** | App toggles `AdaptSoundProvider` (`false -> true -> false`) & `SAContentProvider` (`path=6` EQ=`0`, VolNorm=`0`) via Binder IPC. |
 | **Gate G2 (Detached & Attached) / E2 & E3** | **PASS** | Unplug: `USB_DEVICE_DETACHED -> EVERYDAY_RESTORE adaptOk=true preset=Under 30 years old` (150 ms). Replug: `USB_DEVICE_ATTACHED -> USB_CLEAN adaptOk=true saOk=true preset=Off (no boost)` (95 ms); `verify-dac.ps1` exit `0`. |
