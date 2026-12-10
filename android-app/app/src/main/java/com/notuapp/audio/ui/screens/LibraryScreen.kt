@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -66,7 +67,6 @@ import com.notuapp.audio.LocalAudioTrack
 import com.notuapp.audio.YouTubeTrackItem
 import com.notuapp.audio.ui.LibraryFilter
 import com.notuapp.audio.ui.NotUappUiState
-import com.notuapp.audio.ui.formatSampleRate
 import com.notuapp.audio.ui.formatTimeMs
 import com.notuapp.audio.ui.theme.LocalNotUappPalette
 
@@ -96,6 +96,7 @@ fun LibraryScreen(
             .fillMaxSize()
             .background(Brush.verticalGradient(listOf(p.canvasTop, p.canvasBottom)))
             .statusBarsPadding()
+            .imePadding()
             .testTag("screen_library")
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -216,7 +217,7 @@ fun LibraryScreen(
                             MidnightVioletHeroCard(
                                 title = state.scannedPlaylist?.title ?: state.trackTitle,
                                 subtitle = state.scannedPlaylist?.let { "${it.items.size} YouTube tracks · Ready" }
-                                    ?: "${state.dacName} · ${formatSampleRate(state.sampleRateHz)}",
+                                    ?: "${state.dacName} · ${state.sampleRateDisplay}",
                                 onPlayClick = {
                                     if (state.scannedPlaylist != null) onPlayPlaylistAll(false) else onOpenPlayer()
                                 }
@@ -541,7 +542,7 @@ fun LibraryScreen(
             Column(modifier = Modifier.weight(1f)) {
                 Text(state.trackTitle, color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    text = "${state.trackArtist} · ${formatSampleRate(state.sampleRateHz)}",
+                    text = "${state.trackArtist} · ${state.sampleRateDisplay}",
                     color = p.textSecondary,
                     fontSize = 11.sp,
                     maxLines = 1,

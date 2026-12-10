@@ -1,6 +1,7 @@
 package com.notuapp.audio.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
@@ -25,7 +26,8 @@ import com.notuapp.audio.ui.theme.NotUappTheme
 fun NotUappApp(
     controller: NotUappController,
     onPickSafFile: () -> Unit,
-    onRequestMediaPermissionOrScan: () -> Unit
+    onRequestMediaPermissionOrScan: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit = {}
 ) {
     val state by controller.uiState.collectAsState()
 
@@ -35,10 +37,12 @@ fun NotUappApp(
                 .fillMaxSize()
                 .semantics { testTagsAsResourceId = true },
             containerColor = Color.Transparent,
+            contentWindowInsets = WindowInsets(0),
             bottomBar = {
                 NotUappBottomBar(
                     activeTab = state.activeTab,
-                    onSelectTab = controller::selectTab
+                    onSelectTab = controller::selectTab,
+                    immersiveMode = state.settings.fullscreenImmersiveMode
                 )
             }
         ) { innerPadding ->
@@ -87,7 +91,8 @@ fun NotUappApp(
                         onToggleBitPerfectOutput = controller::setBitPerfectOutput,
                         onToggleHardwareVolume = controller::setHardwareVolumeControl,
                         onRebindSystemAudio = controller::stopAndRebind,
-                        onOpenSettings = { controller.selectTab(AppTab.SETTINGS) }
+                        onOpenSettings = { controller.selectTab(AppTab.SETTINGS) },
+                        onOpenNotificationListenerSettings = onOpenNotificationListenerSettings
                     )
                     AppTab.SETTINGS -> SettingsScreen(
                         state = state,
@@ -98,6 +103,10 @@ fun NotUappApp(
                         onToggleGapless = controller::setGaplessPlayback,
                         onToggleHwVolume = controller::setHardwareVolumeControl,
                         onToggleBitPerfect = controller::setBitPerfectOutput,
+                        onToggleFullscreenImmersive = controller::setFullscreenImmersiveMode,
+                        onToggleAutoReleaseFocus = controller::setAutoReleaseDacOnFocusLoss,
+                        onToggleAutoReleasePause = controller::setAutoReleaseOnPause,
+                        onOpenNotificationListenerSettings = onOpenNotificationListenerSettings,
                         onStartupVolumeCapChange = controller::setStartupVolumeCap,
                         onToggleAdvancedDebug = { controller.toggleAdvancedDebug() },
                         onRunProbe = controller::runDiagnosticProbe,
@@ -109,7 +118,8 @@ fun NotUappApp(
             if (state.showSignalPathSheet) {
                 SignalPathBottomSheet(
                     state = state,
-                    onDismiss = { controller.toggleSignalPathSheet(false) }
+                    onDismiss = { controller.toggleSignalPathSheet(false) },
+                    onOpenNotificationListenerSettings = onOpenNotificationListenerSettings
                 )
             }
         }

@@ -29,12 +29,15 @@ class BitPerfectPlaybackService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var focusRequest: AudioFocusRequest? = null
     private var currentTitle: String = "Bit-Perfect USB Direct"
+    private var lastNotifPlaying: Boolean? = null
+    private var lastNotifTitle: String? = null
 
     var onVolumeKeyAdjust: ((Int) -> Unit)? = null
     var onTogglePlayPause: (() -> Unit)? = null
     var onSkipNext: (() -> Unit)? = null
     var onSkipPrevious: (() -> Unit)? = null
     var onStopRequested: (() -> Unit)? = null
+    var onAudioFocusLost: ((permanent: Boolean) -> Unit)? = null
 
     override fun onBind(intent: Intent?): IBinder = binder
 
@@ -58,6 +61,8 @@ class BitPerfectPlaybackService : Service() {
 
     fun startForegroundPlayback(statusLine: String, initialPercent: Int) {
         currentTitle = statusLine
+        lastNotifPlaying = true
+        lastNotifTitle = statusLine
         wakeLock?.let { if (!it.isHeld) it.acquire(4 * 60 * 60 * 1000L) }
         requestAudioFocus()
         setupMediaSession(initialPercent)
@@ -65,27 +70,36 @@ class BitPerfectPlaybackService : Service() {
     }
 
     fun updatePlaybackState(isPlaying: Boolean, positionMs: Long, statusLine: String = currentTitle) {
+        val stateChanged = isPlaying != lastNotifPlaying || statusLine != lastNotifTitle
         currentTitle = statusLine
-        val state = if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
-        mediaSession?.setPlaybackState(
-            PlaybackStateCompat.Builder()
-                .setActions(
-                    PlaybackStateCompat.ACTION_STOP or
-                        PlaybackStateCompat.ACTION_PLAY_PAUSE or
-                        PlaybackStateCompat.ACTION_PLAY or
-                        PlaybackStateCompat.ACTION_PAUSE or
-                        PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-                        PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
-                )
-                .setState(state, positionMs, if (isPlaying) 1f else 0f)
-                .build()
-        )
-        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, buildNotification(statusLine, isPlaying))
+        if (isPlaying || stateChanged) {
+            val state = if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
+            mediaSession?.setPlaybackState(
+                PlaybackStateCompat.Builder()
+                    .setActions(
+                        PlaybackStateCompat.ACTION_STOP or
+                            PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                            PlaybackStateCompat.ACTION_PLAY or
+                            PlaybackStateCompat.ACTION_PAUSE or
+                            PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+                            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
+                    )
+                    .setState(state, positionMs, if (isPlaying) 1f else 0f)
+                    .build()
+            )
+        }
+        if (stateChanged) {
+            lastNotifPlaying = isPlaying
+            lastNotifTitle = statusLine
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID, buildNotification(statusLine, isPlaying))
+        }
     }
 
     fun stopForegroundPlayback() {
         abandonAudioFocus()
+        lastNotifPlaying = null
+        lastNotifTitle = null
         mediaSession?.isActive = false
         mediaSession?.release()
         mediaSession = null
@@ -149,6 +163,7 @@ class BitPerfectPlaybackService : Service() {
 
     private fun requestAudioFocus() {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        abandonAudioFocus()
         val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -156,7 +171,12 @@ class BitPerfectPlaybackService : Service() {
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
             )
-            .setOnAudioFocusChangeListener { }
+            .setOnAudioFocusChangeListener { focusChange ->
+                when (focusChange) {
+                    AudioManager.AUDIOFOCUS_LOSS -> onAudioFocusLost?.invoke(true)
+                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> onAudioFocusLost?.invoke(false)
+                }
+            }
             .build()
         am.requestAudioFocus(req)
         focusRequest = req
@@ -191,7 +211,7 @@ class BitPerfectPlaybackService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("not-uapp Direct USB")
             .setContentText(text)
-            .setSmallIcon(playPauseIcon)
+            .setSmallIcon(R.drawable.ic_stat_notuapp)
             .setContentIntent(pi)
             .addAction(android.R.drawable.ic_media_previous, "Prev", serviceActionPendingIntent(ACTION_PREV, 1))
             .addAction(playPauseIcon, playPauseLabel, serviceActionPendingIntent(ACTION_TOGGLE_PAUSE, 2))

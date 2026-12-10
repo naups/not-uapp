@@ -31,7 +31,7 @@ class AndroidAudioBackendGateway(
         val dev = session.findRuyiDevice()
         if (dev == null) {
             Log.i(TAG, "USB_NO_DEVICE")
-            onLog("USB_NO_DEVICE: Kinera Celest Ruyi not found.")
+            onLog("USB_NO_DEVICE: No UAC2 USB DAC found.")
             return null
         }
         if (!session.hasPermission(dev)) {
@@ -49,14 +49,33 @@ class AndroidAudioBackendGateway(
     }
 
     override suspend fun refreshHardwareStatus(): HardwareStatusSnapshot {
-        val dev = session.findRuyiDevice()
+        val hw = session.getHardwareInfo()
+        val ext = ExternalAudioMonitor.snapshot(context, isNotUappClaimed = hw.isExclusiveClaimed)
         val dsp = SamsungDspController.readSnapshot(context)
+        val connected = hw.connected || ext.usbAlsaDevicePresent
+        val owner = when {
+            hw.isExclusiveClaimed -> DriverOwner.NOT_UAPP_DIRECT
+            connected -> DriverOwner.ANDROID_ALSA
+            else -> DriverOwner.NONE
+        }
+        val resolvedName = when {
+            hw.connected && hw.deviceName != "No USB DAC" -> hw.deviceName
+            !ext.usbAlsaDeviceName.isNullOrBlank() -> ext.usbAlsaDeviceName
+            connected -> "Kinera Celest Ruyi"
+            else -> "No USB DAC"
+        }
+        val mergedHw = hw.copy(
+            connected = connected,
+            deviceName = resolvedName,
+            supportedRates = hw.supportedRates.ifEmpty { ext.usbCapabilityRates }
+        )
         return HardwareStatusSnapshot(
-            dacConnected = dev != null || session.topology != null,
-            dacName = dev?.productName?.takeIf { it.isNotBlank() } ?: "Kinera Celest Ruyi",
-            dacSubtitle = dev?.let {
-                "VID 0x%04X · PID 0x%04X".format(it.vendorId, it.productId)
-            } ?: "Realtek USB2.0 Audio (0x0BDA:0x4BE2)",
+            dacConnected = connected,
+            dacName = resolvedName,
+            dacSubtitle = if (connected) mergedHw.vidPidLabel else "Connect a UAC2 USB DAC",
+            driverOwner = owner,
+            dacHardwareInfo = mergedHw,
+            externalMedia = ext,
             volumePercent = session.currentVolumePercent,
             volumeDb = session.currentVolumeDb,
             dspSnapshot = dsp
@@ -143,7 +162,7 @@ class AndroidAudioBackendGateway(
         val prog = NativeUsbEngine.nativeGetPlaybackProgress()
         val durMs = if (prog.size >= 2 && prog[1] > 0L) prog[1] else knownDurationMs
         val badge = "${if (isWav) "WAV" else "FLAC"} $bits/${rate / 1000}"
-        val bitPerfect = top.featureUnitVolWritable || session.currentVolumePercent == 100
+        val bitPerfectCapable = top.featureUnitVolWritable || session.currentVolumePercent == 100
 
         onForegroundStarted("$title ($rate Hz / $bits-bit)", session.currentVolumePercent)
         Log.i(
@@ -160,7 +179,8 @@ class AndroidAudioBackendGateway(
             bitDepth = bits,
             durationMs = durMs,
             dacName = session.connectedDeviceName ?: "Kinera Celest Ruyi",
-            bitPerfect = bitPerfect,
+            bitPerfect = bitPerfectCapable,
+            dacHardwareInfo = session.getHardwareInfo(),
             telemetry = SignalPathTelemetry(
                 running = true,
                 ifaceId = alt.ifaceId,
@@ -211,6 +231,7 @@ class AndroidAudioBackendGateway(
                             durationMs = finalDur,
                             dacName = session.connectedDeviceName ?: "Kinera Celest Ruyi",
                             bitPerfect = top.featureUnitVolWritable || session.currentVolumePercent == 100,
+                            dacHardwareInfo = session.getHardwareInfo(),
                             telemetry = SignalPathTelemetry(
                                 running = true,
                                 ifaceId = alt.ifaceId,
@@ -253,6 +274,13 @@ class AndroidAudioBackendGateway(
         return session.setVolumePercent(percent)
     }
 
+    override suspend fun setNativePeq(enabled: Boolean, gainsDb: List<Float>) {
+        if (NativeUsbEngine.isNativeLoaded) {
+            val arr = FloatArray(5) { idx -> gainsDb.getOrElse(idx) { 0f }.coerceIn(-6f, 6f) }
+            NativeUsbEngine.nativeSetPeq(enabled, arr)
+        }
+    }
+
     override suspend fun stopAndRebind(): String {
         streamDecoder.stop()
         val rebind = session.close(tryRebind = true)
@@ -261,10 +289,12 @@ class AndroidAudioBackendGateway(
         return rebind.ifBlank { "released" }
     }
 
-    override suspend fun applyDspProfile(mode: DspProfileMode): String {
+    override suspend fun applyDspProfile(mode: DspProfileMode, preset: DspEqPreset): String {
         return when (mode) {
-            DspProfileMode.USB_DAC -> SamsungDspController.setUsbDspClean(context)
-            DspProfileMode.PHONE_SPEAKER -> SamsungDspController.restoreEverydayDsp(context, force = true)
+            DspProfileMode.USB_DAC ->
+                SamsungDspController.setUsbCleanWithoutResettingPreset(context, preset.samsungPresetIndex)
+            DspProfileMode.PHONE_SPEAKER ->
+                SamsungDspController.restoreEverydayDspWithPreset(context, preset.samsungPresetIndex, force = true)
         }
     }
 

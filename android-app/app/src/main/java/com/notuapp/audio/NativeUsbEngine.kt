@@ -11,6 +11,7 @@ object NativeUsbEngine {
     external fun nativeStop()
     external fun nativeSetPaused(paused: Boolean)
     external fun nativeSeekMs(positionMs: Long)
+    external fun nativeSetPeq(enabled: Boolean, gainsDb: FloatArray)
     external fun nativeGetPlaybackProgress(): LongArray
 
     external fun nativeRunSineProbe(

@@ -10,6 +10,7 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.hardware.usb.UsbManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -22,10 +23,15 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.notuapp.audio.ui.NotUappApp
 import com.notuapp.audio.ui.NotUappController
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -40,6 +46,7 @@ class MainActivity : ComponentActivity() {
 
     private var svc: BitPerfectPlaybackService? = null
     private var svcBound = false
+    private var currentImmersiveMode: Boolean = true
 
     private val svcConn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -50,6 +57,7 @@ class MainActivity : ComponentActivity() {
             svc?.onSkipNext = { controller.skipNext() }
             svc?.onSkipPrevious = { controller.skipPrevious() }
             svc?.onStopRequested = { controller.stopAndRebind() }
+            svc?.onAudioFocusLost = { permanent -> controller.onAudioFocusLost(permanent) }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -65,6 +73,18 @@ class MainActivity : ComponentActivity() {
                 Log.i(TAG, "USB_PERMISSION_RESULT=$granted")
                 controller.appendLog("USB_PERMISSION_RESULT=$granted")
                 if (granted) controller.refreshHardwareStatus()
+            }
+        }
+    }
+
+    private val becomingNoisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
+                val st = controller.uiState.value
+                if (st.isPlaying) {
+                    Log.i(TAG, "ACTION_AUDIO_BECOMING_NOISY -> pausing/releasing safely")
+                    controller.onAudioFocusLost(permanent = false)
+                }
             }
         }
     }
@@ -85,6 +105,7 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
         )
+        applySystemBarsMode(immersive = true)
 
         session = UsbAudioSession(this)
         val prefs = AppPreferencesRepository(this)
@@ -119,12 +140,25 @@ class MainActivity : ComponentActivity() {
         val permFilter = IntentFilter(UsbAudioSession.ACTION_USB_PERMISSION)
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(usbPermReceiver, permFilter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(becomingNoisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), Context.RECEIVER_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(usbPermReceiver, permFilter)
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(becomingNoisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
         }
 
         bindService(Intent(this, BitPerfectPlaybackService::class.java), svcConn, Context.BIND_AUTO_CREATE)
+
+        lifecycleScope.launch {
+            controller.uiState
+                .map { it.settings.fullscreenImmersiveMode }
+                .distinctUntilChanged()
+                .collect { immersive ->
+                    currentImmersiveMode = immersive
+                    applySystemBarsMode(immersive)
+                }
+        }
 
         lifecycleScope.launch {
             while (isActive) {
@@ -132,7 +166,8 @@ class MainActivity : ComponentActivity() {
                 controller.pollTelemetryOnce()
                 val st = controller.uiState.value
                 if (st.isPlaying || st.isPaused) {
-                    svc?.updatePlaybackState(st.isPlaying, st.positionMs, "${st.trackTitle} (${st.sampleRateHz}Hz/${st.bitDepth}b)")
+                    val rateInfo = if (st.sampleRateHz > 0) "${st.sampleRateHz}Hz/${st.bitDepth}b" else "USB"
+                    svc?.updatePlaybackState(st.isPlaying, st.positionMs, "${st.trackTitle} ($rateInfo)")
                 }
             }
         }
@@ -148,11 +183,46 @@ class MainActivity : ComponentActivity() {
                     } else {
                         audioPermLauncher.launch(perm)
                     }
+                },
+                onOpenNotificationListenerSettings = {
+                    ExternalAudioMonitor.openNotificationListenerSettings(this)
                 }
             )
         }
 
         handleIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applySystemBarsMode(currentImmersiveMode)
+        controller.refreshHardwareStatus()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applySystemBarsMode(currentImmersiveMode)
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        controller.onAppBackgrounded()
+    }
+
+    private fun applySystemBarsMode(immersive: Boolean) {
+        val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+        insetsController.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (immersive) {
+            insetsController.hide(WindowInsetsCompat.Type.navigationBars())
+        } else {
+            insetsController.show(WindowInsetsCompat.Type.navigationBars())
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            window.isNavigationBarContrastEnforced = false
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -202,6 +272,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         streamDecoder.stop()
         runCatching { unregisterReceiver(usbPermReceiver) }
+        runCatching { unregisterReceiver(becomingNoisyReceiver) }
         if (svcBound) {
             unbindService(svcConn)
             svcBound = false

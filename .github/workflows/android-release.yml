@@ -1,0 +1,132 @@
+name: Android Build & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-verify-release:
+    name: Build, Test, 16 KB Audit & Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install required Android SDK, Build-Tools, NDK 27 & CMake
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.3.13750724" \
+            "cmake;3.22.1"
+
+      - name: Set up Gradle 8.13
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.13"
+
+      - name: Run JVM & Robolectric Compose Verification Suite
+        working-directory: android-app
+        run: gradle testDebugUnitTest --no-daemon
+
+      - name: Build Debug & Release APKs + Lint Vital
+        working-directory: android-app
+        run: gradle assembleDebug assembleRelease lintVitalRelease --no-daemon
+
+      - name: Verify 16 KB ELF Page Alignment & APK Zipalign
+        run: |
+          set -euo pipefail
+          DEBUG_APK="android-app/app/build/outputs/apk/debug/app-debug.apk"
+          RELEASE_APK="android-app/app/build/outputs/apk/release/app-release-unsigned.apk"
+          READELF="${ANDROID_HOME}/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          ZIPALIGN="${ANDROID_HOME}/build-tools/35.0.0/zipalign"
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          unzip -q -o "$DEBUG_APK" "lib/arm64-v8a/libnotuapp_usb.so" -d "$TMP_DIR"
+          SO_PATH="$TMP_DIR/lib/arm64-v8a/libnotuapp_usb.so"
+
+          echo "=== Checking ELF LOAD segments for 0x4000 (16 KB) alignment ==="
+          "$READELF" -l "$SO_PATH" | tee "$TMP_DIR/elf.txt"
+          LOAD_COUNT=$(grep -cE '^[[:space:]]*LOAD[[:space:]]+' "$TMP_DIR/elf.txt")
+          if [ "$LOAD_COUNT" -eq 0 ]; then
+            echo "ERROR: No LOAD segments found in libnotuapp_usb.so"
+            exit 1
+          fi
+          if grep -E '^[[:space:]]*LOAD[[:space:]]+' "$TMP_DIR/elf.txt" | grep -vqE '0x4000[[:space:]]*$'; then
+            echo "ERROR: Found LOAD segment not aligned to 16 KB (0x4000)"
+            exit 1
+          fi
+
+          echo "=== Verifying 16 KB APK zipalign ==="
+          "$ZIPALIGN" -c -P 16 -v 4 "$DEBUG_APK" >/dev/null
+          "$ZIPALIGN" -c -P 16 -v 4 "$RELEASE_APK" >/dev/null
+          echo "16KB_VERIFY=PASS"
+
+      - name: Stage Release Artifacts & Checksums
+        id: stage
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            LABEL="${GITHUB_REF_NAME}"
+          else
+            LABEL="v0.2-alpha-${GITHUB_SHA:0:7}"
+          fi
+          mkdir -p release-artifacts
+          cp android-app/app/build/outputs/apk/debug/app-debug.apk "release-artifacts/not-uapp-${LABEL}-arm64-debug.apk"
+          cp android-app/app/build/outputs/apk/release/app-release-unsigned.apk "release-artifacts/not-uapp-${LABEL}-arm64-release-unsigned.apk"
+          (cd release-artifacts && sha256sum *.apk > SHA256SUMS.txt)
+          cat release-artifacts/SHA256SUMS.txt
+          echo "label=${LABEL}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: not-uapp-${{ steps.stage.outputs.label }}
+          path: release-artifacts/*
+          retention-days: 30
+
+      - name: Publish GitHub Release on Tag Push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "not-uapp ${{ github.ref_name }}"
+          prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
+          generate_release_notes: true
+          body: |
+            ## not-uapp `${{ github.ref_name }}`
+
+            Compiled and verified automatically via GitHub Actions (`JDK 17` · `Gradle 8.13` · `AGP 8.10.0` · `NDK 27.3.13750724` · `arm64-v8a` 16 KB ELF + `zipalign -c -P 16` verified).
+
+            ### Highlights in `v0.2-alpha`
+            - **Real-Time Native 5-Band Double-Precision Biquad PEQ** inside `usbdevfs` `pumpLoop` (`60 Hz`, `230 Hz`, `1 kHz`, `3.6 kHz`, `14 kHz`, auto headroom pre-amp, `< 40 ms` live slider response) with strict 2-way coupling to **Bit-Perfect USB Output**.
+            - **Zero-Silence App Switching & Audio Handoff**: Fast-stop `usbdevfs` drain, automatic **100% (0.0 dB, unmuted) DAC hardware volume restore** before kernel rebind, proactive DAC release on Pause / Background / `AUDIOFOCUS_LOSS`, and seamless auto-reclaim & resume at the saved timestamp.
+            - **Per-Profile Persistent DSP & Full 3-Theme Parity**: Switching between `USB DAC` and `Phone Speaker` preserves each profile's saved preset; all 6 presets (`Off (Bit-Perfect)`, `Flat`, `Harman`, `Vocal`, `Bass+`, `Custom`) + 5-band PEQ (including draggable vertical bars in Material 3 Expressive) available across all 3 themes.
+            - **Live USB DAC Status & 5-Stage Visual Signal Flow Graph**: Honest hardware clock/driver ownership telemetry (`not-uapp Direct (usbdevfs)` vs `Android System (ALSA)`), optional `NotificationListenerService` external app & track display (e.g. YouTube Music Morphe), centered `Signal Path & Verification` sheet, and non-hardcoded sample rate/depth display.
+            - **Fullscreen Immersive Mode & Adaptive Launcher Icon**: Edge-to-edge immersive navigation (swipe to reveal, toggleable in Settings) and minimalist vector adaptive launcher icon with Android 13–16 monochrome theme support.
+
+            ### Artifacts
+            - `not-uapp-${{ github.ref_name }}-arm64-debug.apk` — ready to install directly via `adb install -r` or sideload.
+            - `not-uapp-${{ github.ref_name }}-arm64-release-unsigned.apk` — unsigned release build for custom signing.
+            - `SHA256SUMS.txt` — SHA-256 verification checksums.
+          files: |
+            release-artifacts/*.apk
+            release-artifacts/SHA256SUMS.txt

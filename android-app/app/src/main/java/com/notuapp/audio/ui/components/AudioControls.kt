@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +46,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
@@ -290,7 +292,8 @@ fun OneUiSteppedVolumeSlider(
 }
 
 /**
- * Theme 1 (Material 3 Expressive): Chunky vertical pill 5-band PEQ bars matching Stitch v2.
+ * Theme 1 (Material 3 Expressive): Draggable & tappable chunky vertical pill 5-band PEQ bars
+ * matching native C++ biquad center frequencies (60Hz, 230Hz, 1kHz, 3.6kHz, 14kHz).
  */
 @Composable
 fun ExpressiveVerticalPeq(
@@ -301,16 +304,16 @@ fun ExpressiveVerticalPeq(
     trackColor: Color,
     textColor: Color
 ) {
-    val labels = listOf("32Hz", "125Hz", "1kHz", "4kHz", "16kHz")
+    val labels = com.notuapp.audio.ui.DspEqPreset.PEQ_BAND_LABELS
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceEvenly
     ) {
         bandsDb.take(5).forEachIndexed { idx, gain ->
-            val norm = ((gain + 6f) / 12f).coerceIn(0.08f, 1f)
+            val norm = ((gain + 6f) / 12f).coerceIn(0.05f, 1f)
             val fill = when (idx) {
                 0, 4 -> pinkAccent
-                2 -> Color(0xFF47577D)
+                2 -> Color(0xFF5D74A8)
                 else -> blueAccent
             }
             Column(
@@ -326,14 +329,38 @@ fun ExpressiveVerticalPeq(
                 Spacer(Modifier.height(6.dp))
                 Box(
                     modifier = Modifier
-                        .width(26.dp)
-                        .height(116.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .width(30.dp)
+                        .height(124.dp)
+                        .clip(RoundedCornerShape(15.dp))
                         .background(trackColor)
                         .testTag("m3e_peq_band_$idx")
-                        .clickable {
-                            val next = if (gain >= 4.5f) -3.0f else gain + 1.5f
-                            onBandChange(idx, next)
+                        .semantics {
+                            contentDescription = "PEQ band ${labels[idx]}"
+                            stateDescription = "${"%.1f".format(gain)} dB"
+                            onClick {
+                                val next = if (gain >= 4.5f) -3.0f else gain + 1.5f
+                                onBandChange(idx, next)
+                                true
+                            }
+                        }
+                        .pointerInput(idx, onBandChange) {
+                            detectTapGestures { pos ->
+                                if (size.height > 0) {
+                                    val ratio = (1f - (pos.y / size.height)).coerceIn(0f, 1f)
+                                    val db = ((ratio * 12f - 6f) * 2f).roundToInt() / 2f
+                                    onBandChange(idx, db.coerceIn(-6f, 6f))
+                                }
+                            }
+                        }
+                        .pointerInput(idx, onBandChange) {
+                            detectVerticalDragGestures { change, _ ->
+                                change.consume()
+                                if (size.height > 0) {
+                                    val ratio = (1f - (change.position.y / size.height)).coerceIn(0f, 1f)
+                                    val db = ((ratio * 12f - 6f) * 2f).roundToInt() / 2f
+                                    onBandChange(idx, db.coerceIn(-6f, 6f))
+                                }
+                            }
                         },
                     contentAlignment = Alignment.BottomCenter
                 ) {
@@ -341,8 +368,16 @@ fun ExpressiveVerticalPeq(
                         modifier = Modifier
                             .fillMaxWidth()
                             .fillMaxHeight(norm)
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(RoundedCornerShape(15.dp))
                             .background(fill)
+                    )
+                    // Center 0 dB reference hairline
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .fillMaxWidth(0.7f)
+                            .height(1.dp)
+                            .background(Color.White.copy(alpha = 0.28f))
                     )
                 }
                 Spacer(Modifier.height(6.dp))
@@ -572,16 +607,18 @@ private fun iconForTab(tab: AppTab): ImageVector = when (tab) {
 fun NotUappBottomBar(
     activeTab: AppTab,
     onSelectTab: (AppTab) -> Unit,
+    immersiveMode: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalNotUappPalette.current
+    val navPadModifier = if (immersiveMode) Modifier else Modifier.navigationBarsPadding()
     when (palette.themeId) {
         AppThemeId.MATERIAL_3_EXPRESSIVE -> {
             Row(
                 modifier = modifier
                     .fillMaxWidth()
                     .background(palette.bottomBarSurface)
-                    .navigationBarsPadding()
+                    .then(navPadModifier)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceAround,
                 verticalAlignment = Alignment.CenterVertically
@@ -627,8 +664,9 @@ fun NotUappBottomBar(
             Box(
                 modifier = modifier
                     .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 12.dp)
+                    .background(palette.canvasBottom)
+                    .then(navPadModifier)
+                    .padding(horizontal = 20.dp, vertical = if (immersiveMode) 8.dp else 10.dp)
             ) {
                 Row(
                     modifier = Modifier
@@ -672,8 +710,9 @@ fun NotUappBottomBar(
             Box(
                 modifier = modifier
                     .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 18.dp, vertical = 12.dp)
+                    .background(Color.Black)
+                    .then(navPadModifier)
+                    .padding(horizontal = 18.dp, vertical = if (immersiveMode) 8.dp else 10.dp)
             ) {
                 Row(
                     modifier = Modifier

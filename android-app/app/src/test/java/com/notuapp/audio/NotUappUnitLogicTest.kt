@@ -1,5 +1,7 @@
 package com.notuapp.audio
 
+import com.notuapp.audio.ui.DspEqPreset
+import com.notuapp.audio.ui.NotUappUiState
 import com.notuapp.audio.ui.SignalPathTelemetry
 import com.notuapp.audio.ui.formatSampleRate
 import com.notuapp.audio.ui.formatTimeMs
@@ -23,8 +25,8 @@ class NotUappUnitLogicTest {
     }
 
     @Test
-    fun signalPathTelemetry_parsesNativeStatsStringAccurately() {
-        val raw = "running=true frames=1152000 urbs=900 errs=0 underruns=0 lowBits=2292960 exactMatch=true dec=aaaa1111 usb=aaaa1111"
+    fun signalPathTelemetry_parsesNativeStatsStringIncludingPeqFlag() {
+        val raw = "running=true frames=1152000 urbs=900 errs=0 underruns=0 lowBits=2292960 exactMatch=false peqActive=true dec=aaaa1111 usb=bbbb2222"
         val parsed = SignalPathTelemetry.parseNativeStats(raw)
         assertTrue(parsed.running)
         assertEquals(1_152_000L, parsed.framesSubmitted)
@@ -32,9 +34,10 @@ class NotUappUnitLogicTest {
         assertEquals(0L, parsed.urbErrors)
         assertEquals(0L, parsed.underruns)
         assertEquals(2_292_960L, parsed.nonZeroLowBits)
-        assertTrue(parsed.exactMatch)
+        assertFalse(parsed.exactMatch)
+        assertTrue(parsed.peqActive)
         assertEquals("aaaa1111", parsed.decHash)
-        assertEquals("aaaa1111", parsed.usbHash)
+        assertEquals("bbbb2222", parsed.usbHash)
     }
 
     @Test
@@ -54,5 +57,68 @@ class NotUappUnitLogicTest {
         }
         assertEquals(AppThemeId.MATERIAL_3_EXPRESSIVE, AppThemeId.fromKey("unknown_key"))
         assertEquals(AppThemeId.MATERIAL_3_EXPRESSIVE, AppThemeId.fromKey(null))
+    }
+
+    @Test
+    fun dspEqPreset_usesVerifiedOneUi85SamsungIndices() {
+        assertEquals(0, DspEqPreset.OFF_BIT_PERFECT.samsungPresetIndex)
+        assertEquals(0, DspEqPreset.FLAT.samsungPresetIndex)
+        assertEquals(1, DspEqPreset.BASS_PLUS.samsungPresetIndex)
+        assertEquals(2, DspEqPreset.HARMAN.samsungPresetIndex)
+        assertEquals(4, DspEqPreset.VOCAL.samsungPresetIndex)
+        assertEquals(5, DspEqPreset.CUSTOM.samsungPresetIndex)
+        assertEquals("Balanced", SamsungDspController.presetLabelForIndex(0))
+        assertEquals("Bass Boost", SamsungDspController.presetLabelForIndex(1))
+        assertEquals("Smooth", SamsungDspController.presetLabelForIndex(2))
+        assertEquals("Dynamic", SamsungDspController.presetLabelForIndex(3))
+        assertEquals("Clear (Vocal)", SamsungDspController.presetLabelForIndex(4))
+        assertEquals("Custom", SamsungDspController.presetLabelForIndex(5))
+    }
+
+    @Test
+    fun uiState_defaultsAreHonestNotHardcodedAndReflectRouteState() {
+        val idle = NotUappUiState()
+        assertEquals(0, idle.sampleRateHz)
+        assertEquals(0, idle.bitDepth)
+        assertEquals("Standby (-- kHz)", idle.sampleRateDisplay)
+        assertEquals("No Active Stream", idle.formatDepthDisplay)
+
+        val alsaExternal = idle.copy(
+            dacConnected = true,
+            dacName = "Kinera Celest Ruyi",
+            driverOwner = DriverOwner.ANDROID_ALSA,
+            externalMedia = ExternalMediaState(
+                isMusicActive = true,
+                activeAppLabel = "YouTube Music Morphe",
+                systemOutputSampleRateHz = 48000,
+                usbCapabilityRates = listOf(44100, 48000, 96000, 192000)
+            )
+        )
+        assertEquals("~48 kHz Mixer", alsaExternal.sampleRateDisplay)
+        assertEquals("USB 44.1–192 kHz", alsaExternal.formatDepthDisplay)
+        assertTrue(alsaExternal.dacBadgeSummary.contains("YouTube Music Morphe"))
+
+        val direct = idle.copy(
+            dacConnected = true,
+            dacName = "Kinera Celest Ruyi",
+            driverOwner = DriverOwner.NOT_UAPP_DIRECT,
+            sampleRateHz = 96000,
+            bitDepth = 24,
+            bitPerfectActive = true
+        )
+        assertEquals("96 kHz", direct.sampleRateDisplay)
+        assertEquals("24-bit Direct PCM", direct.formatDepthDisplay)
+        assertTrue(direct.dacBadgeSummary.contains("Bit-Perfect"))
+    }
+
+    @Test
+    fun appPreferences_serializesAndParsesPeqBandsSafely() {
+        val encoded = AppPreferencesRepository.serializeBands(listOf(4.5f, 2.0f, 0.0f, -1.5f, 6.0f))
+        val decoded = AppPreferencesRepository.parseBands(encoded, listOf(0f, 0f, 0f, 0f, 0f))
+        assertEquals(listOf(4.5f, 2.0f, 0.0f, -1.5f, 6.0f), decoded)
+        assertEquals(
+            listOf(1f, 1f, 1f, 1f, 1f),
+            AppPreferencesRepository.parseBands("corrupted", listOf(1f, 1f, 1f, 1f, 1f))
+        )
     }
 }

@@ -21,10 +21,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Usb
@@ -73,6 +75,10 @@ fun SettingsScreen(
     onToggleGapless: (Boolean) -> Unit,
     onToggleHwVolume: (Boolean) -> Unit,
     onToggleBitPerfect: (Boolean) -> Unit,
+    onToggleFullscreenImmersive: (Boolean) -> Unit,
+    onToggleAutoReleaseFocus: (Boolean) -> Unit,
+    onToggleAutoReleasePause: (Boolean) -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit,
     onStartupVolumeCapChange: (Int) -> Unit,
     onToggleAdvancedDebug: () -> Unit,
     onRunProbe: (String) -> Unit,
@@ -80,6 +86,11 @@ fun SettingsScreen(
 ) {
     val p = LocalNotUappPalette.current
     val context = LocalContext.current
+    val versionDisplay = if (BuildConfig.VERSION_NAME.contains(BuildConfig.RELEASE_CODENAME, ignoreCase = true)) {
+        "v${BuildConfig.VERSION_NAME}"
+    } else {
+        "v${BuildConfig.VERSION_NAME}-${BuildConfig.RELEASE_CODENAME}"
+    }
 
     Column(
         modifier = Modifier
@@ -114,7 +125,7 @@ fun SettingsScreen(
                     .padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
                 Text(
-                    text = if (state.dacConnected) "USB DAC Ready" else "v${BuildConfig.VERSION_NAME} ${BuildConfig.RELEASE_CODENAME}",
+                    text = if (state.dacConnected) "USB DAC Ready" else versionDisplay,
                     color = p.secondaryAccent,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
@@ -251,7 +262,11 @@ fun SettingsScreen(
         ) {
             SettingsToggleRow(
                 title = "Bit-Perfect USB Output",
-                subtitle = "Bypass AudioFlinger & OS resampling",
+                subtitle = if (state.settings.bitPerfectOutput) {
+                    "Bypass AudioFlinger & PEQ (1:1 integer)"
+                } else {
+                    "Paused — Native PEQ (${state.usbDacPreset.label}) active"
+                },
                 checked = state.settings.bitPerfectOutput,
                 onCheckedChange = onToggleBitPerfect,
                 tag = "toggle_bit_perfect"
@@ -264,6 +279,61 @@ fun SettingsScreen(
                 onCheckedChange = onToggleHwVolume,
                 tag = "toggle_hw_volume"
             )
+            HorizontalDivider(color = p.divider, modifier = Modifier.padding(horizontal = 16.dp))
+            SettingsToggleRow(
+                title = "Auto-Release DAC for Other Apps",
+                subtitle = "Release USB & restore 100% HW gain on audio focus loss",
+                checked = state.settings.autoReleaseDacOnFocusLoss,
+                onCheckedChange = onToggleAutoReleaseFocus,
+                tag = "toggle_auto_release_focus"
+            )
+            HorizontalDivider(color = p.divider, modifier = Modifier.padding(horizontal = 16.dp))
+            SettingsToggleRow(
+                title = "Auto-Release DAC When Paused",
+                subtitle = "Proactively rebind to Android ALSA when paused/backgrounded",
+                checked = state.settings.autoReleaseOnPause,
+                onCheckedChange = onToggleAutoReleasePause,
+                tag = "toggle_auto_release_pause"
+            )
+            HorizontalDivider(color = p.divider, modifier = Modifier.padding(horizontal = 16.dp))
+            SettingsToggleRow(
+                title = "Fullscreen Immersive Mode",
+                subtitle = "Hide 3-button navigation bar (swipe edge to reveal)",
+                checked = state.settings.fullscreenImmersiveMode,
+                onCheckedChange = onToggleFullscreenImmersive,
+                tag = "toggle_immersive_mode"
+            )
+            HorizontalDivider(color = p.divider, modifier = Modifier.padding(horizontal = 16.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("row_notification_access")
+                    .clickable(onClick = onOpenNotificationListenerSettings)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.NotificationsActive,
+                    contentDescription = null,
+                    tint = if (state.externalMedia.notificationListenerGranted) p.statusGreen else p.secondaryAccent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("External App Detection", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        text = if (state.externalMedia.notificationListenerGranted) {
+                            "Granted — live external app & song shown in Signal Flow"
+                        } else {
+                            "Optional — tap for Notification Access (on Android 13–16 sideload, tap App Info ⋮ → Allow restricted settings first)"
+                        },
+                        color = p.textSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = p.textMuted)
+            }
             HorizontalDivider(color = p.divider, modifier = Modifier.padding(horizontal = 16.dp))
             SettingsToggleRow(
                 title = "Auto USB DSP-Clean on Attach",
@@ -435,7 +505,7 @@ fun SettingsScreen(
                 Text("not-uapp Direct USB", color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
             }
             Text(
-                text = "v${BuildConfig.VERSION_NAME}-${BuildConfig.RELEASE_CODENAME}",
+                text = versionDisplay,
                 color = p.textSecondary,
                 fontSize = 12.sp,
                 fontFamily = FontFamily.Monospace,

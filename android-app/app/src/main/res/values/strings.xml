@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">not-uapp</string>
+    <string name="media_monitor_service_name">not-uapp Route Monitor</string>
 </resources>

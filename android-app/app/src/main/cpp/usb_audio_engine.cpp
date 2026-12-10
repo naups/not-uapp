@@ -11,6 +11,7 @@
 #include <math.h>
 #include <stdint.h>
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
@@ -163,6 +164,179 @@ struct UsbSlot {
     bool inFlight = false;
 };
 
+// 5-band double-precision Direct Form II Transposed biquad PEQ for live USB audio
+enum class FilterKind {
+    LOW_SHELF,
+    PEAKING,
+    HIGH_SHELF
+};
+
+struct BiquadFilter {
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0;
+    double a1 = 0.0, a2 = 0.0;
+    double z1[2] = {0.0, 0.0};
+    double z2[2] = {0.0, 0.0};
+
+    void resetState() {
+        z1[0] = z1[1] = 0.0;
+        z2[0] = z2[1] = 0.0;
+    }
+
+    void configure(FilterKind kind, double sampleRate, double freqHz, double q, double gainDb) {
+        if (sampleRate <= 0.0 || fabs(gainDb) < 0.01) {
+            b0 = 1.0; b1 = 0.0; b2 = 0.0;
+            a1 = 0.0; a2 = 0.0;
+            return;
+        }
+        const double clampedFreq = std::min(freqHz, sampleRate * 0.45);
+        const double A = pow(10.0, gainDb / 40.0);
+        const double w0 = 2.0 * M_PI * clampedFreq / sampleRate;
+        const double cosw = cos(w0);
+        const double sinw = sin(w0);
+        const double alpha = sinw / (2.0 * std::max(0.1, q));
+
+        double nb0 = 1.0, nb1 = 0.0, nb2 = 0.0;
+        double na0 = 1.0, na1 = 0.0, na2 = 0.0;
+
+        switch (kind) {
+            case FilterKind::PEAKING:
+                nb0 = 1.0 + alpha * A;
+                nb1 = -2.0 * cosw;
+                nb2 = 1.0 - alpha * A;
+                na0 = 1.0 + alpha / A;
+                na1 = -2.0 * cosw;
+                na2 = 1.0 - alpha / A;
+                break;
+            case FilterKind::LOW_SHELF: {
+                const double twoSqrtAAlpha = 2.0 * sqrt(A) * alpha;
+                nb0 = A * ((A + 1.0) - (A - 1.0) * cosw + twoSqrtAAlpha);
+                nb1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cosw);
+                nb2 = A * ((A + 1.0) - (A - 1.0) * cosw - twoSqrtAAlpha);
+                na0 = (A + 1.0) + (A - 1.0) * cosw + twoSqrtAAlpha;
+                na1 = -2.0 * ((A - 1.0) + (A + 1.0) * cosw);
+                na2 = (A + 1.0) + (A - 1.0) * cosw - twoSqrtAAlpha;
+                break;
+            }
+            case FilterKind::HIGH_SHELF: {
+                const double twoSqrtAAlpha = 2.0 * sqrt(A) * alpha;
+                nb0 = A * ((A + 1.0) + (A - 1.0) * cosw + twoSqrtAAlpha);
+                nb1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cosw);
+                nb2 = A * ((A + 1.0) + (A - 1.0) * cosw - twoSqrtAAlpha);
+                na0 = (A + 1.0) - (A - 1.0) * cosw + twoSqrtAAlpha;
+                na1 = 2.0 * ((A - 1.0) - (A + 1.0) * cosw);
+                na2 = (A + 1.0) - (A - 1.0) * cosw - twoSqrtAAlpha;
+                break;
+            }
+        }
+        if (fabs(na0) < 1e-12) na0 = 1.0;
+        b0 = nb0 / na0;
+        b1 = nb1 / na0;
+        b2 = nb2 / na0;
+        a1 = na1 / na0;
+        a2 = na2 / na0;
+    }
+
+    inline double process(double x, int ch) {
+        const double y = b0 * x + z1[ch];
+        z1[ch] = b1 * x - a1 * y + z2[ch];
+        z2[ch] = b2 * x - a2 * y;
+        return y;
+    }
+};
+
+struct PeqChain {
+    static constexpr int NUM_BANDS = 5;
+    BiquadFilter bands[NUM_BANDS];
+    double preAmpLinear = 1.0;
+
+    void resetState() {
+        for (int i = 0; i < NUM_BANDS; ++i) bands[i].resetState();
+    }
+
+    void configure(int sampleRate, const float gainsDb[NUM_BANDS]) {
+        static constexpr double FREQS[NUM_BANDS] = {60.0, 230.0, 1000.0, 3600.0, 14000.0};
+        static constexpr double QS[NUM_BANDS] = {0.70710678, 1.0, 1.0, 1.0, 0.70710678};
+        static constexpr FilterKind KINDS[NUM_BANDS] = {
+            FilterKind::LOW_SHELF,
+            FilterKind::PEAKING,
+            FilterKind::PEAKING,
+            FilterKind::PEAKING,
+            FilterKind::HIGH_SHELF
+        };
+        double maxPos = 0.0;
+        for (int i = 0; i < NUM_BANDS; ++i) {
+            const double g = std::max(-6.0, std::min(6.0, (double)gainsDb[i]));
+            if (g > maxPos) maxPos = g;
+            bands[i].configure(KINDS[i], (double)sampleRate, FREQS[i], QS[i], g);
+        }
+        if (maxPos > 0.01) {
+            const double preAmpDb = -(maxPos + 0.5);
+            preAmpLinear = pow(10.0, preAmpDb / 20.0);
+        } else {
+            preAmpLinear = 1.0;
+        }
+    }
+
+    void processBufferInPlace(uint8_t* buf, size_t totalBytes, int channels, int subslotBytes) {
+        if (channels != 2 || (subslotBytes != 2 && subslotBytes != 3 && subslotBytes != 4)) return;
+        const size_t frameBytes = (size_t)channels * (size_t)subslotBytes;
+        const size_t frames = totalBytes / frameBytes;
+        uint8_t* p = buf;
+        for (size_t f = 0; f < frames; ++f) {
+            for (int ch = 0; ch < 2; ++ch) {
+                double x = 0.0;
+                if (subslotBytes == 2) {
+                    const int16_t s = (int16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+                    x = (double)s / 32768.0;
+                } else if (subslotBytes == 3) {
+                    int32_t raw = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+                    if (raw & 0x800000) raw |= ~0xFFFFFF;
+                    x = (double)raw / 8388608.0;
+                } else {
+                    const int32_t raw = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24));
+                    x = (double)raw / 2147483648.0;
+                }
+
+                double y = x * preAmpLinear;
+                for (int b = 0; b < NUM_BANDS; ++b) {
+                    y = bands[b].process(y, ch);
+                }
+                if (y > 1.0) y = 1.0;
+                if (y < -1.0) y = -1.0;
+
+                if (subslotBytes == 2) {
+                    int32_t v = (int32_t)llround(y * 32767.0);
+                    if (v < -32768) v = -32768;
+                    if (v > 32767) v = 32767;
+                    const uint16_t u = (uint16_t)(int16_t)v;
+                    p[0] = u & 0xFF;
+                    p[1] = (u >> 8) & 0xFF;
+                    p += 2;
+                } else if (subslotBytes == 3) {
+                    int32_t v = (int32_t)llround(y * 8388607.0);
+                    if (v < -8388608) v = -8388608;
+                    if (v > 8388607) v = 8388607;
+                    const uint32_t u = (uint32_t)v;
+                    p[0] = u & 0xFF;
+                    p[1] = (u >> 8) & 0xFF;
+                    p[2] = (u >> 16) & 0xFF;
+                    p += 3;
+                } else {
+                    int64_t v = llround(y * 2147483647.0);
+                    if (v < -2147483648LL) v = -2147483648LL;
+                    if (v > 2147483647LL) v = 2147483647LL;
+                    const uint32_t u = (uint32_t)(int32_t)v;
+                    p[0] = u & 0xFF;
+                    p[1] = (u >> 8) & 0xFF;
+                    p[2] = (u >> 16) & 0xFF;
+                    p[3] = (u >> 24) & 0xFF;
+                    p += 4;
+                }
+            }
+        }
+    }
+};
+
 struct UsbEngine {
     std::mutex mu;
     std::condition_variable cv;
@@ -204,12 +378,34 @@ struct UsbEngine {
     std::string lastDecHash;
     std::string lastUsbHash;
 
+    std::mutex peqMu;
+    std::atomic<bool> peqEnabled{false};
+    std::atomic<uint64_t> peqGeneration{0};
+    std::atomic<bool> peqResetPending{false};
+    float peqGainsDb[PeqChain::NUM_BANDS] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
     std::thread pumpThread;
     std::thread fileThread;
     std::atomic<bool> decodingActive{false};
     std::atomic<uint64_t> totalSrcFrames{0};
     std::atomic<uint64_t> decodedFrames{0};
     std::atomic<int> srcBitsPerSample{16};
+
+    void setPeq(bool enabled, const float gains[PeqChain::NUM_BANDS]) {
+        std::lock_guard<std::mutex> lk(peqMu);
+        bool wasEnabled = peqEnabled.load(std::memory_order_relaxed);
+        for (int i = 0; i < PeqChain::NUM_BANDS; ++i) {
+            float g = gains[i];
+            if (g < -6.0f) g = -6.0f;
+            if (g > 6.0f) g = 6.0f;
+            peqGainsDb[i] = g;
+        }
+        if (enabled && !wasEnabled) {
+            peqResetPending.store(true, std::memory_order_release);
+        }
+        peqEnabled.store(enabled, std::memory_order_release);
+        peqGeneration.fetch_add(1, std::memory_order_release);
+    }
 
     void initRing(size_t bytes) {
         std::lock_guard<std::mutex> lk(mu);
@@ -291,7 +487,7 @@ struct UsbEngine {
         usbHashedBytes.store(cur + take);
     }
 
-    void pumpLoop(int silenceLeadUrbs, uint64_t stopAfterFrames) {
+    void pumpLoop(int silenceLeadUrbs, uint64_t stopAfterFrames, bool allowPeq) {
         setpriority(PRIO_PROCESS, 0, -16);
         const int frameBytes = channels * subslotBytes;
         const size_t maxSlotBytes = (size_t)packetsPerUrb * (size_t)maxPacketSize;
@@ -301,6 +497,10 @@ struct UsbEngine {
             slots[i].bufCap = maxSlotBytes;
             slots[i].buf = (uint8_t*)calloc(1, maxSlotBytes);
         }
+
+        PeqChain localPeq;
+        uint64_t seenPeqGen = UINT64_MAX;
+        localPeq.resetState();
 
         uint32_t acc = 0;
         uint64_t localFrames = 0;
@@ -337,6 +537,22 @@ struct UsbEngine {
                 } else {
                     startAudioCounted = true;
                     consumedAudio = true;
+                    if (allowPeq && peqEnabled.load(std::memory_order_acquire)) {
+                        const uint64_t gen = peqGeneration.load(std::memory_order_acquire);
+                        if (gen != seenPeqGen) {
+                            float localGains[PeqChain::NUM_BANDS];
+                            {
+                                std::lock_guard<std::mutex> lk(peqMu);
+                                memcpy(localGains, peqGainsDb, sizeof(localGains));
+                            }
+                            localPeq.configure(sampleRate, localGains);
+                            seenPeqGen = gen;
+                        }
+                        if (peqResetPending.exchange(false, std::memory_order_acq_rel)) {
+                            localPeq.resetState();
+                        }
+                        localPeq.processBufferInPlace(slot.buf, totalBytes, channels, subslotBytes);
+                    }
                     hashUsbBytes(slot.buf, totalBytes);
                 }
             }
@@ -384,7 +600,7 @@ struct UsbEngine {
             }
 
             struct pollfd pfd = { usbFd, POLLOUT, 0 };
-            int pr = poll(&pfd, 1, 200);
+            int pr = poll(&pfd, 1, 15);
             if (pr < 0 && errno == EINTR) continue;
             if (pr < 0) {
                 urbErrors.fetch_add(1);
@@ -415,8 +631,8 @@ struct UsbEngine {
             }
         }
 
-        // Drain all remaining URBs cleanly BEFORE returning so setAlt(0) never runs with pending URBs
-        for (int pass = 0; pass < 30 && inFlight > 0; ++pass) {
+        // Fast clean drain of all remaining URBs BEFORE returning so setAlt(0) never runs with pending URBs
+        for (int pass = 0; pass < 40 && inFlight > 0; ++pass) {
             struct usbdevfs_urb* reaped = nullptr;
             while (ioctl(usbFd, USBDEVFS_REAPURBNDELAY, &reaped) == 0 && reaped != nullptr) {
                 auto* slot = static_cast<UsbSlot*>(reaped->usercontext);
@@ -425,18 +641,18 @@ struct UsbEngine {
             }
             if (inFlight <= 0) break;
             struct pollfd pfd = { usbFd, POLLOUT, 0 };
-            poll(&pfd, 1, 20);
+            poll(&pfd, 1, 5);
         }
         if (inFlight > 0) {
             for (int i = 0; i < NUM_URBS; ++i) {
                 if (slots[i].inFlight) ioctl(usbFd, USBDEVFS_DISCARDURB, slots[i].urb);
             }
             struct usbdevfs_urb* reaped = nullptr;
-            for (int t = 0; t < 20 && inFlight > 0; ++t) {
+            for (int t = 0; t < 25 && inFlight > 0; ++t) {
                 while (ioctl(usbFd, USBDEVFS_REAPURBNDELAY, &reaped) == 0 && reaped != nullptr) {
                     inFlight--;
                 }
-                usleep(5000);
+                usleep(2000);
             }
         }
 
@@ -579,7 +795,7 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeRunSineProbe(
     const double twoPiFreq = 2.0 * M_PI * 1000.0 / (double)sampleRate;
     gEngine.running.store(true);
     gEngine.pumpThread = std::thread([totalFrames] {
-        gEngine.pumpLoop(4, totalFrames);
+        gEngine.pumpLoop(4, totalFrames, false);
     });
 
     std::vector<uint8_t> chunk(4096 * 2 * subslotBytes);
@@ -692,7 +908,8 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeStartFilePlayback(
 
     gEngine.running.store(true);
     gEngine.decodingActive.store(true);
-    gEngine.pumpThread = std::thread([] { gEngine.pumpLoop(8, 0); });
+    gEngine.peqResetPending.store(true);
+    gEngine.pumpThread = std::thread([] { gEngine.pumpLoop(8, 0, true); });
 
     gEngine.fileThread = std::thread([dupFd, isWav, srcBits, usbSubslotBytes] {
         FdReader reader{dupFd, 0};
@@ -710,6 +927,7 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeStartFilePlayback(
                         uint64_t clamped = (uint64_t)std::min<int64_t>(seekTo, (int64_t)wav.totalPCMFrameCount);
                         if (drwav_seek_to_pcm_frame(&wav, clamped)) {
                             gEngine.clearRing();
+                            gEngine.peqResetPending.store(true);
                             gEngine.playbackBaseFrame.store(clamped);
                             gEngine.framesPlayedSinceBase.store(0);
                             gEngine.decodedFrames.store(clamped);
@@ -753,6 +971,7 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeStartFilePlayback(
                         uint64_t clamped = (uint64_t)std::min<int64_t>(seekTo, (int64_t)flac->totalPCMFrameCount);
                         if (drflac_seek_to_pcm_frame(flac, clamped)) {
                             gEngine.clearRing();
+                            gEngine.peqResetPending.store(true);
                             gEngine.playbackBaseFrame.store(clamped);
                             gEngine.framesPlayedSinceBase.store(0);
                             gEngine.decodedFrames.store(clamped);
@@ -826,7 +1045,8 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeStartPcmStream(
     gEngine.initRing(512 * 1024);
 
     gEngine.running.store(true);
-    gEngine.pumpThread = std::thread([] { gEngine.pumpLoop(8, 0); });
+    gEngine.peqResetPending.store(true);
+    gEngine.pumpThread = std::thread([] { gEngine.pumpLoop(8, 0, true); });
     return JNI_TRUE;
 }
 
@@ -878,6 +1098,22 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeGetPlaybackProgress(JNIEnv* env, jo
     return out;
 }
 
+JNIEXPORT void JNICALL
+Java_com_notuapp_audio_NativeUsbEngine_nativeSetPeq(JNIEnv* env, jobject, jboolean enabled, jfloatArray gainsDb) {
+    float gains[PeqChain::NUM_BANDS] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (gainsDb != nullptr) {
+        jsize n = env->GetArrayLength(gainsDb);
+        jint copyCount = n < PeqChain::NUM_BANDS ? n : PeqChain::NUM_BANDS;
+        if (copyCount > 0) {
+            env->GetFloatArrayRegion(gainsDb, 0, copyCount, gains);
+        }
+    }
+    gEngine.setPeq(enabled == JNI_TRUE, gains);
+    LOGI("PEQ updated: enabled=%s gains=[%.1f, %.1f, %.1f, %.1f, %.1f]",
+         enabled == JNI_TRUE ? "true" : "false",
+         gains[0], gains[1], gains[2], gains[3], gains[4]);
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_notuapp_audio_NativeUsbEngine_nativeGetStats(JNIEnv* env, jobject) {
     std::string dec, usb;
@@ -889,7 +1125,7 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeGetStats(JNIEnv* env, jobject) {
     bool exact = (dec == usb && gEngine.usbHashedBytes.load() > 0);
     char buf[512];
     snprintf(buf, sizeof(buf),
-             "running=%s frames=%llu urbs=%llu errs=%llu underruns=%llu lowBits=%llu exactMatch=%s dec=%s usb=%s",
+             "running=%s frames=%llu urbs=%llu errs=%llu underruns=%llu lowBits=%llu exactMatch=%s peqActive=%s dec=%s usb=%s",
              gEngine.running.load() ? "true" : "false",
              (unsigned long long)gEngine.framesSubmitted.load(),
              (unsigned long long)gEngine.urbsSubmitted.load(),
@@ -897,6 +1133,7 @@ Java_com_notuapp_audio_NativeUsbEngine_nativeGetStats(JNIEnv* env, jobject) {
              (unsigned long long)gEngine.underruns.load(),
              (unsigned long long)gEngine.nonZeroLowBits.load(),
              exact ? "true" : "false",
+             gEngine.peqEnabled.load() ? "true" : "false",
              dec.c_str(), usb.c_str());
     return env->NewStringUTF(buf);
 }

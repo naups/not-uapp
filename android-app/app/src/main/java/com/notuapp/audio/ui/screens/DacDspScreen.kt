@@ -3,6 +3,7 @@ package com.notuapp.audio.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,14 +44,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.notuapp.audio.AppThemeId
+import com.notuapp.audio.DriverOwner
 import com.notuapp.audio.ui.DspEqPreset
 import com.notuapp.audio.ui.DspProfileMode
 import com.notuapp.audio.ui.NotUappUiState
 import com.notuapp.audio.ui.components.ExpressiveVerticalPeq
-import com.notuapp.audio.ui.formatSampleRate
+import com.notuapp.audio.ui.components.SignalFlowGraph
 import com.notuapp.audio.ui.theme.LocalNotUappPalette
 
 @Composable
@@ -62,15 +65,18 @@ fun DacDspScreen(
     onToggleBitPerfectOutput: (Boolean) -> Unit,
     onToggleHardwareVolume: (Boolean) -> Unit,
     onRebindSystemAudio: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit = {}
 ) {
     when (state.activeTheme) {
         AppThemeId.MATERIAL_3_EXPRESSIVE -> M3ExpressiveDacDsp(
             state = state,
             onSelectDspProfile = onSelectDspProfile,
+            onSelectPreset = onSelectPreset,
             onUpdatePeqBand = onUpdatePeqBand,
             onRebindSystemAudio = onRebindSystemAudio,
-            onOpenSettings = onOpenSettings
+            onOpenSettings = onOpenSettings,
+            onOpenNotificationListenerSettings = onOpenNotificationListenerSettings
         )
         AppThemeId.MIDNIGHT_VIOLET_WAVE -> MidnightVioletDacDsp(
             state = state,
@@ -78,14 +84,357 @@ fun DacDspScreen(
             onSelectPreset = onSelectPreset,
             onUpdatePeqBand = onUpdatePeqBand,
             onRebindSystemAudio = onRebindSystemAudio,
-            onOpenSettings = onOpenSettings
+            onOpenSettings = onOpenSettings,
+            onOpenNotificationListenerSettings = onOpenNotificationListenerSettings
         )
         AppThemeId.SAMSUNG_ONE_UI_85 -> SamsungOneUiDacDsp(
             state = state,
             onSelectDspProfile = onSelectDspProfile,
+            onSelectPreset = onSelectPreset,
+            onUpdatePeqBand = onUpdatePeqBand,
             onToggleBitPerfectOutput = onToggleBitPerfectOutput,
             onToggleHardwareVolume = onToggleHardwareVolume,
-            onRebindSystemAudio = onRebindSystemAudio
+            onRebindSystemAudio = onRebindSystemAudio,
+            onOpenNotificationListenerSettings = onOpenNotificationListenerSettings
+        )
+    }
+}
+
+/**
+ * Shared live USB DAC hardware & Samsung DSP status card (Audit Fix #2 & #4).
+ */
+@Composable
+private fun LiveDacHardwareStatusCard(
+    state: NotUappUiState,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalNotUappPalette.current
+    val hw = state.dacHardwareInfo
+    val sa = state.samsungDspSnapshot
+    val ownerTint = when (state.driverOwner) {
+        DriverOwner.NOT_UAPP_DIRECT -> p.statusGreen
+        DriverOwner.ANDROID_ALSA -> p.secondaryAccent
+        DriverOwner.NONE -> p.textMuted
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(p.cardCornerRadius))
+            .background(p.cardSurface)
+            .border(
+                width = if (p.cardBorder.alpha > 0f) 1.dp else 0.dp,
+                color = p.cardBorder,
+                shape = RoundedCornerShape(p.cardCornerRadius)
+            )
+            .padding(15.dp)
+            .testTag("card_dac_hardware_status")
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (state.dacConnected) p.statusGreen else p.dangerRed)
+                    )
+                    Text(
+                        text = if (state.dacConnected) "USB DAC CONNECTED" else "NO USB DAC",
+                        color = if (state.dacConnected) p.statusGreen else p.textMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = state.dacName,
+                    color = p.textPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${hw.vidPidLabel} · ${hw.busSpeedLabel}",
+                    color = p.textSecondary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p.cardSurfaceElevated),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Rounded.Usb, contentDescription = null, tint = ownerTint)
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Driver ownership pill
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(ownerTint.copy(alpha = 0.16f))
+                .border(1.dp, ownerTint.copy(alpha = 0.35f), RoundedCornerShape(999.dp))
+                .padding(horizontal = 11.dp, vertical = 4.dp)
+                .testTag("dac_driver_owner_pill")
+        ) {
+            Text(
+                text = "Driver: ${state.driverOwner.badgeLabel}",
+                color = ownerTint,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // Honest Sample Rate & Format/Depth boxes (never hardcoded)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p.cardSurfaceElevated)
+                    .padding(11.dp)
+                    .testTag("dac_sample_rate_card")
+            ) {
+                Text("SAMPLE RATE", color = p.textMuted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = state.sampleRateDisplay,
+                    color = p.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(p.cardSurfaceElevated)
+                    .padding(11.dp)
+                    .testTag("dac_format_depth_card")
+            ) {
+                Text("FORMAT / DEPTH", color = p.textMuted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = state.formatDepthDisplay,
+                    color = p.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        // Detailed UAC2 & Samsung DSP telemetry line
+        val clockLine = if (hw.clockSourceId > 0) {
+            "Clock ID ${hw.clockSourceId} (${hw.supportedRatesLabel}) · FU ID ${hw.featureUnitId.takeIf { it > 0 } ?: "--"} (${hw.volRangeLabel})"
+        } else {
+            "USB Cap: ${hw.supportedRatesLabel} · Mode: ${if (state.peqEngineActive) "PEQ (${state.usbDacPreset.label})" else if (state.settings.bitPerfectOutput) "Bit-Perfect" else "Shared"}"
+        }
+        Text(
+            text = clockLine,
+            color = p.textSecondary,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+        )
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = "Samsung DSP · Adapt: ${if (sa.adaptSoundEnabled) sa.adaptPresetName else "Off"} · SA EQ: ${sa.equalizerPresetLabel} · VolNorm: ${if (sa.volumeNormalizationEnabled) "On" else "Off"} · Path: ${if (sa.audioPath >= 0) sa.audioPath else "--"}",
+            color = p.textMuted,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+        )
+    }
+}
+
+/**
+ * Shared 6-Preset Chips row rendered across ALL 3 themes with consistent testTags.
+ */
+@Composable
+private fun DspPresetChipRow(
+    selectedPreset: DspEqPreset,
+    onSelectPreset: (DspEqPreset) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalNotUappPalette.current
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        DspEqPreset.entries.forEach { preset ->
+            val selected = selectedPreset == preset
+            val chipBg = when {
+                selected && preset == DspEqPreset.OFF_BIT_PERFECT -> p.statusGreen.copy(alpha = 0.24f)
+                selected -> p.primaryAccent
+                else -> p.cardSurfaceElevated
+            }
+            val chipBorder = when {
+                selected && preset == DspEqPreset.OFF_BIT_PERFECT -> p.statusGreen
+                selected -> p.primaryAccent
+                else -> p.cardBorder
+            }
+            val textColor = when {
+                selected && preset == DspEqPreset.OFF_BIT_PERFECT -> p.statusGreen
+                selected -> p.onPrimaryAccent
+                else -> p.textSecondary
+            }
+            Box(
+                modifier = Modifier
+                    .testTag("preset_${preset.name.lowercase()}")
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(chipBg)
+                    .border(1.dp, chipBorder, RoundedCornerShape(999.dp))
+                    .clickable { onSelectPreset(preset) }
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = preset.label,
+                    color = textColor,
+                    fontSize = 11.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CouplingStatusNote(state: NotUappUiState) {
+    val p = LocalNotUappPalette.current
+    val isUsb = state.dspProfile == DspProfileMode.USB_DAC
+    val noteText = when {
+        isUsb && !state.peqEngineActive ->
+            "Bit-Perfect Output ON · Native PEQ bypassed (1:1 integer USB)"
+        isUsb && state.peqEngineActive ->
+            "Native 5-Band PEQ Active (${state.usbDacPreset.label}) · Bit-Perfect Output automatically OFF"
+        else ->
+            "Phone Speaker Profile (${state.speakerPreset.label}) · Separate from USB DAC Bit-Perfect"
+    }
+    val tint = if (isUsb && !state.peqEngineActive) p.statusGreen else p.secondaryAccent
+    Text(
+        text = noteText,
+        color = tint,
+        fontSize = 11.sp,
+        fontFamily = FontFamily.Monospace,
+        modifier = Modifier.testTag("dsp_coupling_status_note")
+    )
+}
+
+@Composable
+private fun HorizontalFiveBandPeqSliders(
+    bandsDb: List<Float>,
+    onBandChange: (Int, Float) -> Unit,
+    thumbColor: Color,
+    activeTrackColor: Color,
+    inactiveTrackColor: Color,
+    tagPrefix: String
+) {
+    val p = LocalNotUappPalette.current
+    val labels = DspEqPreset.PEQ_BAND_LABELS
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        bandsDb.take(5).forEachIndexed { idx, gain ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = labels[idx],
+                    color = p.textSecondary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.width(50.dp)
+                )
+                Slider(
+                    value = gain,
+                    onValueChange = { onBandChange(idx, it) },
+                    valueRange = -6f..6f,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("${tagPrefix}_peq_band_$idx"),
+                    colors = SliderDefaults.colors(
+                        thumbColor = thumbColor,
+                        activeTrackColor = activeTrackColor,
+                        inactiveTrackColor = inactiveTrackColor
+                    )
+                )
+                Text(
+                    text = if (gain >= 0f) "+${"%.1f".format(gain)}" else "%.1f".format(gain),
+                    color = p.textPrimary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.width(42.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveSignalFlowCard(
+    state: NotUappUiState,
+    onOpenNotificationListenerSettings: () -> Unit
+) {
+    val p = LocalNotUappPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(p.cardCornerRadius))
+            .background(p.cardSurface)
+            .border(
+                width = if (p.cardBorder.alpha > 0f) 1.dp else 0.dp,
+                color = p.cardBorder,
+                shape = RoundedCornerShape(p.cardCornerRadius)
+            )
+            .padding(15.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Live Audio Signal Flow", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            Text(
+                text = if (state.driverOwner == DriverOwner.NOT_UAPP_DIRECT) "DIRECT" else "SYSTEM",
+                color = if (state.driverOwner == DriverOwner.NOT_UAPP_DIRECT) p.statusGreen else p.secondaryAccent,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        SignalFlowGraph(
+            state = state,
+            compact = true,
+            onRequestNotificationAccess = onOpenNotificationListenerSettings
         )
     }
 }
@@ -94,9 +443,11 @@ fun DacDspScreen(
 private fun M3ExpressiveDacDsp(
     state: NotUappUiState,
     onSelectDspProfile: (DspProfileMode) -> Unit,
+    onSelectPreset: (DspEqPreset) -> Unit,
     onUpdatePeqBand: (Int, Float) -> Unit,
     onRebindSystemAudio: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit
 ) {
     val p = LocalNotUappPalette.current
     Column(
@@ -134,61 +485,22 @@ private fun M3ExpressiveDacDsp(
                     .background(p.cardSurface)
                     .padding(horizontal = 12.dp, vertical = 5.dp)
             ) {
-                Text("DIRECT MODE", color = p.secondaryAccent, fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-            }
-        }
-
-        Spacer(Modifier.height(16.dp))
-
-        // USB DAC Expressive Status Card
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(24.dp))
-                .background(p.cardSurface)
-                .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(p.primaryAccent)
-                            .padding(horizontal = 10.dp, vertical = 3.dp)
-                    ) {
-                        Text("USB DAC", color = p.onPrimaryAccent, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Text(
-                        text = "${formatSampleRate(state.sampleRateHz)} / ${state.bitDepth}-bit Direct USB",
-                        color = p.textSecondary,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-                Spacer(Modifier.height(10.dp))
                 Text(
-                    text = if (state.bitPerfectActive) "Bit-Perfect Active" else if (state.dacConnected) "USB DAC Ready" else "Waiting for USB DAC",
-                    color = p.textPrimary,
-                    fontSize = 18.sp,
+                    text = if (state.peqEngineActive) "PEQ ACTIVE" else if (state.bitPerfectActive) "BIT-PERFECT" else "DIRECT ENGINE",
+                    color = if (state.bitPerfectActive) p.statusGreen else p.secondaryAccent,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold
                 )
-                Text(state.dacName, color = p.textSecondary, fontSize = 13.sp)
-            }
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(p.cardSurfaceElevated),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(Icons.Rounded.Usb, contentDescription = null, tint = p.secondaryAccent)
             }
         }
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
+        LiveDacHardwareStatusCard(state = state)
 
-        // Samsung Dual-Profile DSP Card with chunky vertical PEQ bars
+        Spacer(Modifier.height(14.dp))
+
+        // Dual-Profile DSP + 6 Presets + Draggable Vertical 5-Band PEQ
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -201,10 +513,10 @@ private fun M3ExpressiveDacDsp(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Samsung Dual-Profile DSP", color = p.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-                Text("5-Band PEQ", color = p.textMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                Text("Dual-Profile DSP & PEQ", color = p.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text("Drag or tap bars", color = p.textMuted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
             }
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -214,15 +526,16 @@ private fun M3ExpressiveDacDsp(
             ) {
                 DspProfileMode.entries.forEach { mode ->
                     val active = state.dspProfile == mode
-                    Box(
+                    val savedLabel = if (mode == DspProfileMode.USB_DAC) state.usbDacPreset.label else state.speakerPreset.label
+                    Column(
                         modifier = Modifier
                             .weight(1f)
                             .testTag("dsp_profile_${mode.name.lowercase()}")
                             .clip(RoundedCornerShape(999.dp))
                             .background(if (active) p.secondaryAccent else Color.Transparent)
                             .clickable { onSelectDspProfile(mode) }
-                            .padding(vertical = 9.dp),
-                        contentAlignment = Alignment.Center
+                            .padding(vertical = 7.dp, horizontal = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
                             text = mode.label,
@@ -230,10 +543,19 @@ private fun M3ExpressiveDacDsp(
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold
                         )
+                        Text(
+                            text = savedLabel,
+                            color = if (active) p.onSecondaryAccent.copy(alpha = 0.8f) else p.textMuted,
+                            fontSize = 9.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(12.dp))
+            DspPresetChipRow(selectedPreset = state.dspPreset, onSelectPreset = onSelectPreset)
+            Spacer(Modifier.height(14.dp))
             ExpressiveVerticalPeq(
                 bandsDb = state.peqBandsDb,
                 onBandChange = onUpdatePeqBand,
@@ -243,17 +565,13 @@ private fun M3ExpressiveDacDsp(
                 textColor = p.textPrimary
             )
             Spacer(Modifier.height(10.dp))
-            Text(
-                text = "Adapt Sound: ${if (state.samsungDspSnapshot.adaptSoundEnabled) state.samsungDspSnapshot.adaptPresetName else "Off (USB Clean)"} · VolNorm: ${if (state.samsungDspSnapshot.volumeNormalizationEnabled) "On" else "Off"}",
-                color = p.textMuted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace
-            )
+            CouplingStatusNote(state = state)
         }
 
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(14.dp))
+        LiveSignalFlowCard(state = state, onOpenNotificationListenerSettings = onOpenNotificationListenerSettings)
 
-        // Pastel pink pill CTA matching Stitch v2
+        Spacer(Modifier.height(16.dp))
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -269,7 +587,7 @@ private fun M3ExpressiveDacDsp(
             Spacer(Modifier.width(8.dp))
             Text("Rebind to System Audio", color = p.onPrimaryAccent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
         }
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(16.dp))
     }
 }
 
@@ -280,11 +598,10 @@ private fun MidnightVioletDacDsp(
     onSelectPreset: (DspEqPreset) -> Unit,
     onUpdatePeqBand: (Int, Float) -> Unit,
     onRebindSystemAudio: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit
 ) {
     val p = LocalNotUappPalette.current
-    val bandLabels = listOf("60 Hz", "230 Hz", "910 Hz", "3.6 kHz", "14 kHz")
-
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -305,84 +622,28 @@ private fun MidnightVioletDacDsp(
             }
         }
 
-        Spacer(Modifier.height(10.dp))
-
-        // Frosted USB Audio Driver Card — calm muted slate-violet (#524B7A), NO neon purple!
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(22.dp))
-                .background(p.cardSurface.copy(alpha = 0.78f))
-                .border(1.dp, p.cardBorder, RoundedCornerShape(22.dp))
-                .padding(15.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("USB AUDIO DRIVER", color = p.textMuted, fontSize = 10.sp, letterSpacing = 1.sp)
-                    Text(state.dacName, color = p.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(p.primaryAccent)
-                        .padding(horizontal = 11.dp, vertical = 5.dp)
-                ) {
-                    Text(
-                        text = if (state.bitPerfectActive) "• Bit-Perfect Active" else "• USB Standby",
-                        color = p.onPrimaryAccent,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(p.cardSurfaceElevated.copy(alpha = 0.75f))
-                        .padding(12.dp)
-                ) {
-                    Text("SAMPLE RATE", color = p.textMuted, fontSize = 10.sp)
-                    Text(formatSampleRate(state.sampleRateHz), color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                }
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(p.cardSurfaceElevated.copy(alpha = 0.75f))
-                        .padding(12.dp)
-                ) {
-                    Text("FORMAT / DEPTH", color = p.textMuted, fontSize = 10.sp)
-                    Text("${state.bitDepth}-bit PCM", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-                }
-            }
-        }
+        Spacer(Modifier.height(8.dp))
+        LiveDacHardwareStatusCard(state = state)
 
         Spacer(Modifier.height(14.dp))
 
-        // Samsung Dual-Profile DSP Frosted Card with tight balanced spacing (Stitch v2 muted variant)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(22.dp))
-                .background(p.cardSurface.copy(alpha = 0.78f))
+                .background(p.cardSurface.copy(alpha = 0.84f))
                 .border(1.dp, p.cardBorder, RoundedCornerShape(22.dp))
                 .padding(15.dp)
         ) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Samsung Dual-Profile DSP", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                Text("5-Band PEQ", color = p.textMuted, fontSize = 11.sp)
+                Text("Dual-Profile DSP & PEQ", color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                Text("5-Band Biquad", color = p.textMuted, fontSize = 11.sp)
             }
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 DspProfileMode.entries.forEach { mode ->
                     val active = state.dspProfile == mode
+                    val savedLabel = if (mode == DspProfileMode.USB_DAC) state.usbDacPreset.label else state.speakerPreset.label
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -395,65 +656,38 @@ private fun MidnightVioletDacDsp(
                                 shape = RoundedCornerShape(14.dp)
                             )
                             .clickable { onSelectDspProfile(mode) }
-                            .padding(12.dp)
+                            .padding(11.dp)
                     ) {
                         Text(mode.label, color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                         Text(
-                            text = if (mode == DspProfileMode.USB_DAC) state.dacName else "Everyday Speaker",
+                            text = "Preset: $savedLabel",
                             color = p.textSecondary,
-                            fontSize = 11.sp
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
             }
+            Spacer(Modifier.height(12.dp))
+            DspPresetChipRow(selectedPreset = state.dspPreset, onSelectPreset = onSelectPreset)
             Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                DspEqPreset.entries.forEach { preset ->
-                    val selected = state.dspPreset == preset
-                    Box(
-                        modifier = Modifier
-                            .testTag("preset_${preset.name.lowercase()}")
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (selected) p.primaryAccent else p.cardSurfaceElevated)
-                            .clickable { onSelectPreset(preset) }
-                            .padding(horizontal = 12.dp, vertical = 5.dp)
-                    ) {
-                        Text(preset.label, color = if (selected) Color.White else p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-            Spacer(Modifier.height(10.dp))
-            state.peqBandsDb.take(5).forEachIndexed { idx, gain ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(bandLabels[idx], color = p.textSecondary, fontSize = 11.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(52.dp))
-                    Slider(
-                        value = gain,
-                        onValueChange = { onUpdatePeqBand(idx, it) },
-                        valueRange = -6f..6f,
-                        modifier = Modifier.weight(1f),
-                        colors = SliderDefaults.colors(
-                            thumbColor = Color.White,
-                            activeTrackColor = p.primaryAccent,
-                            inactiveTrackColor = p.cardSurfaceElevated
-                        )
-                    )
-                    Text(
-                        text = if (gain >= 0f) "+${"%.0f".format(gain)} dB" else "${"%.0f".format(gain)} dB",
-                        color = p.textPrimary,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.width(42.dp)
-                    )
-                }
-            }
+            HorizontalFiveBandPeqSliders(
+                bandsDb = state.peqBandsDb,
+                onBandChange = onUpdatePeqBand,
+                thumbColor = Color.White,
+                activeTrackColor = p.primaryAccent,
+                inactiveTrackColor = p.cardSurfaceElevated,
+                tagPrefix = "violet"
+            )
+            Spacer(Modifier.height(6.dp))
+            CouplingStatusNote(state = state)
         }
 
         Spacer(Modifier.height(14.dp))
+        LiveSignalFlowCard(state = state, onOpenNotificationListenerSettings = onOpenNotificationListenerSettings)
 
-        // Calm muted dusky slate-violet Rebind pill (ZERO neon glow!)
+        Spacer(Modifier.height(14.dp))
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -469,7 +703,7 @@ private fun MidnightVioletDacDsp(
             Spacer(Modifier.width(8.dp))
             Text("Rebind to System Audio", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
         }
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(16.dp))
     }
 }
 
@@ -477,9 +711,12 @@ private fun MidnightVioletDacDsp(
 private fun SamsungOneUiDacDsp(
     state: NotUappUiState,
     onSelectDspProfile: (DspProfileMode) -> Unit,
+    onSelectPreset: (DspEqPreset) -> Unit,
+    onUpdatePeqBand: (Int, Float) -> Unit,
     onToggleBitPerfectOutput: (Boolean) -> Unit,
     onToggleHardwareVolume: (Boolean) -> Unit,
-    onRebindSystemAudio: () -> Unit
+    onRebindSystemAudio: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit
 ) {
     val p = LocalNotUappPalette.current
     Column(
@@ -505,7 +742,10 @@ private fun SamsungOneUiDacDsp(
         Text("DAC & DSP", color = p.textPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(12.dp))
 
-        Text("USB Audio", color = p.textSecondary, fontSize = 12.sp, modifier = Modifier.padding(start = 8.dp, bottom = 6.dp))
+        LiveDacHardwareStatusCard(state = state)
+
+        Spacer(Modifier.height(14.dp))
+        Text("USB Audio Engine", color = p.textSecondary, fontSize = 12.sp, modifier = Modifier.padding(start = 8.dp, bottom = 6.dp))
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -517,7 +757,14 @@ private fun SamsungOneUiDacDsp(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("Bit-Perfect USB Exclusive Mode", color = p.textPrimary, fontSize = 15.sp)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Bit-Perfect USB Output", color = p.textPrimary, fontSize = 15.sp)
+                    Text(
+                        text = if (state.settings.bitPerfectOutput) "PEQ Off · 1:1 Direct" else "Paused · PEQ (${state.usbDacPreset.label})",
+                        color = if (state.settings.bitPerfectOutput) p.statusGreen else p.primaryAccent,
+                        fontSize = 12.sp
+                    )
+                }
                 Switch(
                     checked = state.settings.bitPerfectOutput,
                     onCheckedChange = onToggleBitPerfectOutput,
@@ -548,19 +795,10 @@ private fun SamsungOneUiDacDsp(
                     )
                 )
             }
-            HorizontalDivider(color = p.divider, modifier = Modifier.padding(horizontal = 16.dp))
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp)) {
-                Text("Active Output Device", color = p.textPrimary, fontSize = 15.sp)
-                Text(
-                    text = "${state.dacName} · ${formatSampleRate(state.sampleRateHz)}/${state.bitDepth}-bit",
-                    color = p.primaryAccent,
-                    fontSize = 12.sp
-                )
-            }
         }
 
-        Spacer(Modifier.height(16.dp))
-        Text("Samsung Dual-Profile DSP", color = p.textSecondary, fontSize = 12.sp, modifier = Modifier.padding(start = 8.dp, bottom = 6.dp))
+        Spacer(Modifier.height(14.dp))
+        Text("Dual-Profile DSP & 5-Band PEQ", color = p.textSecondary, fontSize = 12.sp, modifier = Modifier.padding(start = 8.dp, bottom = 6.dp))
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -570,6 +808,7 @@ private fun SamsungOneUiDacDsp(
             DspProfileMode.entries.forEachIndexed { idx, mode ->
                 if (idx > 0) HorizontalDivider(color = p.divider, modifier = Modifier.padding(horizontal = 16.dp))
                 val selected = state.dspProfile == mode
+                val savedLabel = if (mode == DspProfileMode.USB_DAC) state.usbDacPreset.label else state.speakerPreset.label
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -582,9 +821,9 @@ private fun SamsungOneUiDacDsp(
                         Text(mode.label, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                         Text(
                             text = if (mode == DspProfileMode.USB_DAC) {
-                                "Direct Path · Adapt Sound Off · Flat EQ"
+                                "Preset: $savedLabel · Samsung Adapt Off"
                             } else {
-                                "Dolby Atmos · Adapt Sound Everyday"
+                                "Preset: $savedLabel · Everyday Speaker"
                             },
                             color = if (selected) p.primaryAccent else p.textSecondary,
                             fontSize = 12.sp
@@ -597,10 +836,27 @@ private fun SamsungOneUiDacDsp(
                     )
                 }
             }
+            HorizontalDivider(color = p.divider, modifier = Modifier.padding(horizontal = 16.dp))
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                DspPresetChipRow(selectedPreset = state.dspPreset, onSelectPreset = onSelectPreset)
+                Spacer(Modifier.height(10.dp))
+                HorizontalFiveBandPeqSliders(
+                    bandsDb = state.peqBandsDb,
+                    onBandChange = onUpdatePeqBand,
+                    thumbColor = Color.White,
+                    activeTrackColor = p.primaryAccent,
+                    inactiveTrackColor = Color(0xFF2B2B32),
+                    tagPrefix = "oneui"
+                )
+                Spacer(Modifier.height(4.dp))
+                CouplingStatusNote(state = state)
+            }
         }
 
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(14.dp))
+        LiveSignalFlowCard(state = state, onOpenNotificationListenerSettings = onOpenNotificationListenerSettings)
 
+        Spacer(Modifier.height(16.dp))
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -613,6 +869,6 @@ private fun SamsungOneUiDacDsp(
         ) {
             Text("Rebind to System Audio", color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
         }
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(16.dp))
     }
 }

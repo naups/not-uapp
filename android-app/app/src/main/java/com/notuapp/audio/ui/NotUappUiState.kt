@@ -1,6 +1,9 @@
 package com.notuapp.audio.ui
 
 import com.notuapp.audio.AppThemeId
+import com.notuapp.audio.DacHardwareInfo
+import com.notuapp.audio.DriverOwner
+import com.notuapp.audio.ExternalMediaState
 import com.notuapp.audio.LocalAudioTrack
 import com.notuapp.audio.ResolvedYouTubePlaylist
 import com.notuapp.audio.SamsungDspSnapshot
@@ -26,11 +29,32 @@ enum class DspProfileMode(val label: String) {
     PHONE_SPEAKER("Phone Speaker")
 }
 
-enum class DspEqPreset(val label: String, val samsungPresetIndex: Int, val gainsDb: List<Float>) {
+/**
+ * 6 presets shared identically across all 3 UI themes.
+ * Samsung SoundAlive indices verified live on One UI 8.5 (SM-M156B):
+ *   0=Balanced, 1=Bass Boost, 2=Smooth, 3=Dynamic, 4=Clear (Vocal), 5=Custom.
+ * Native C++ 5-band PEQ frequencies: 60 Hz (LS), 230 Hz, 1 kHz, 3.6 kHz, 14 kHz (HS).
+ */
+enum class DspEqPreset(
+    val label: String,
+    val samsungPresetIndex: Int,
+    val gainsDb: List<Float>,
+    val isBitPerfectBypass: Boolean = false
+) {
+    OFF_BIT_PERFECT("Off (Bit-Perfect)", 0, listOf(0f, 0f, 0f, 0f, 0f), isBitPerfectBypass = true),
     FLAT("Flat", 0, listOf(0f, 0f, 0f, 0f, 0f)),
-    HARMAN("Harman", 0, listOf(2.5f, 1.0f, 0.0f, 1.5f, 3.0f)),
-    VOCAL("Vocal", 3, listOf(-1.0f, 1.5f, 3.0f, 2.0f, 0.5f)),
-    BASS_PLUS("Bass+", 1, listOf(4.0f, 2.5f, 0.0f, 0.5f, 1.0f))
+    HARMAN("Harman", 2, listOf(2.5f, 0.5f, 0.0f, 1.5f, 2.0f)),
+    VOCAL("Vocal", 4, listOf(-1.5f, 0.5f, 2.5f, 3.0f, 1.0f)),
+    BASS_PLUS("Bass+", 1, listOf(4.5f, 2.5f, 0.0f, 0.5f, 1.0f)),
+    CUSTOM("Custom", 5, listOf(0f, 0f, 0f, 0f, 0f));
+
+    companion object {
+        val PEQ_BAND_LABELS = listOf("60Hz", "230Hz", "1kHz", "3.6kHz", "14kHz")
+
+        fun fromKey(key: String?, fallback: DspEqPreset): DspEqPreset {
+            return entries.firstOrNull { it.name.equals(key, ignoreCase = true) } ?: fallback
+        }
+    }
 }
 
 enum class PlaybackSourceType {
@@ -47,15 +71,16 @@ data class SignalPathTelemetry(
     val underruns: Long = 0L,
     val nonZeroLowBits: Long = 0L,
     val exactMatch: Boolean = false,
+    val peqActive: Boolean = false,
     val decHash: String = "",
     val usbHash: String = "",
     val ifaceId: Int = 2,
-    val altSetting: Int = 2,
-    val subslotBytes: Int = 3,
+    val altSetting: Int = 0,
+    val subslotBytes: Int = 0,
     val clockSourceId: Int = 30,
     val featureUnitId: Int = 16,
-    val codecLabel: String = "FLAC Lossless",
-    val decoderLabel: String = "dr_flac Pure Integer"
+    val codecLabel: String = "Standby",
+    val decoderLabel: String = "Idle"
 ) {
     companion object {
         fun parseNativeStats(raw: String, previous: SignalPathTelemetry = SignalPathTelemetry()): SignalPathTelemetry {
@@ -72,6 +97,7 @@ data class SignalPathTelemetry(
                 underruns = tokens["underruns"]?.toLongOrNull() ?: previous.underruns,
                 nonZeroLowBits = tokens["lowBits"]?.toLongOrNull() ?: previous.nonZeroLowBits,
                 exactMatch = tokens["exactMatch"] == "true",
+                peqActive = tokens["peqActive"] == "true",
                 decHash = tokens["dec"] ?: previous.decHash,
                 usbHash = tokens["usb"] ?: previous.usbHash
             )
@@ -94,18 +120,23 @@ data class NotUappUiState(
     val activeTab: AppTab = AppTab.PLAYER,
     val settings: UserAppSettings = UserAppSettings(),
     val dacConnected: Boolean = false,
-    val dacName: String = "Kinera Celest Ruyi",
-    val dacProductSubtitle: String = "Realtek USB2.0 Audio (0x0BDA:0x4BE2)",
-    val sampleRateHz: Int = 96000,
-    val bitDepth: Int = 24,
+    val dacName: String = "No USB DAC",
+    val dacProductSubtitle: String = "Connect a UAC2 USB DAC",
+    val driverOwner: DriverOwner = DriverOwner.NONE,
+    val dacHardwareInfo: DacHardwareInfo = DacHardwareInfo(),
+    val externalMedia: ExternalMediaState = ExternalMediaState(),
+    val sampleRateHz: Int = 0,
+    val bitDepth: Int = 0,
     val bitPerfectActive: Boolean = false,
     val sourceType: PlaybackSourceType = PlaybackSourceType.IDLE,
-    val trackTitle: String = "Ready for Bit-Perfect USB",
+    val trackTitle: String = "Ready for Direct USB",
     val trackArtist: String = "Connect USB DAC or select a track",
-    val trackFormatBadge: String = "FLAC 24/96",
+    val trackFormatBadge: String = "STANDBY",
     val isPlaying: Boolean = false,
     val isPaused: Boolean = false,
     val isBuffering: Boolean = false,
+    val autoReleasedForSystem: Boolean = false,
+    val savedResumePositionMs: Long = 0L,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val shuffleEnabled: Boolean = false,
@@ -126,8 +157,6 @@ data class NotUappUiState(
     val queue: List<QueueEntry> = emptyList(),
     val queueIndex: Int = -1,
     val dspProfile: DspProfileMode = DspProfileMode.USB_DAC,
-    val dspPreset: DspEqPreset = DspEqPreset.HARMAN,
-    val peqBandsDb: List<Float> = DspEqPreset.HARMAN.gainsDb,
     val samsungDspSnapshot: SamsungDspSnapshot = SamsungDspSnapshot(),
     val telemetry: SignalPathTelemetry = SignalPathTelemetry(),
     val showSignalPathSheet: Boolean = false,
@@ -137,14 +166,82 @@ data class NotUappUiState(
 ) {
     val activeTheme: AppThemeId get() = settings.theme
 
+    val usbDacPreset: DspEqPreset
+        get() = if (settings.bitPerfectOutput) {
+            DspEqPreset.OFF_BIT_PERFECT
+        } else {
+            val parsed = DspEqPreset.fromKey(settings.usbDacPresetKey, DspEqPreset.HARMAN)
+            if (parsed == DspEqPreset.OFF_BIT_PERFECT) DspEqPreset.HARMAN else parsed
+        }
+
+    val usbDacBandsDb: List<Float>
+        get() = when (usbDacPreset) {
+            DspEqPreset.CUSTOM -> settings.usbDacCustomBands
+            else -> usbDacPreset.gainsDb
+        }
+
+    val speakerPreset: DspEqPreset
+        get() = DspEqPreset.fromKey(settings.speakerPresetKey, DspEqPreset.BASS_PLUS)
+
+    val speakerBandsDb: List<Float>
+        get() = when (speakerPreset) {
+            DspEqPreset.CUSTOM -> settings.speakerCustomBands
+            else -> speakerPreset.gainsDb
+        }
+
+    val dspPreset: DspEqPreset
+        get() = if (dspProfile == DspProfileMode.USB_DAC) usbDacPreset else speakerPreset
+
+    val peqBandsDb: List<Float>
+        get() = if (dspProfile == DspProfileMode.USB_DAC) usbDacBandsDb else speakerBandsDb
+
+    val peqEngineActive: Boolean
+        get() = !settings.bitPerfectOutput && usbDacPreset != DspEqPreset.OFF_BIT_PERFECT
+
     val progressFraction: Float
         get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
 
+    val sampleRateDisplay: String
+        get() = when {
+            driverOwner == DriverOwner.NOT_UAPP_DIRECT && sampleRateHz > 0 -> formatSampleRate(sampleRateHz)
+            driverOwner == DriverOwner.ANDROID_ALSA && externalMedia.isMusicActive ->
+                "~${formatSampleRate(externalMedia.systemOutputSampleRateHz)} Mixer"
+            driverOwner == DriverOwner.ANDROID_ALSA -> "ALSA Ready"
+            else -> "Standby (-- kHz)"
+        }
+
+    val formatDepthDisplay: String
+        get() = when {
+            driverOwner == DriverOwner.NOT_UAPP_DIRECT && bitDepth > 0 -> "${bitDepth}-bit Direct PCM"
+            driverOwner == DriverOwner.ANDROID_ALSA -> {
+                val capRates = externalMedia.usbCapabilityRates.ifEmpty { dacHardwareInfo.supportedRates }
+                if (capRates.size >= 2) {
+                    "USB ${formatCompactRate(capRates.first())}–${formatCompactRate(capRates.last())} kHz"
+                } else {
+                    "Android Mixer"
+                }
+            }
+            else -> "No Active Stream"
+        }
+
     val dacBadgeSummary: String
-        get() {
-            val khz = formatSampleRate(sampleRateHz)
-            val mode = if (bitPerfectActive) "Bit-Perfect" else if (dacConnected) "USB Ready" else "USB Standby"
-            return "$dacName · $khz/${bitDepth}-bit · $mode"
+        get() = when (driverOwner) {
+            DriverOwner.NOT_UAPP_DIRECT -> {
+                val rateStr = if (sampleRateHz > 0) "${formatSampleRate(sampleRateHz)}/${bitDepth}-bit" else "Direct USB"
+                val modeStr = if (peqEngineActive) "PEQ (${usbDacPreset.label})" else "Bit-Perfect"
+                "$dacName · $rateStr · $modeStr"
+            }
+            DriverOwner.ANDROID_ALSA -> {
+                val app = externalMedia.activeAppLabel
+                if (externalMedia.isMusicActive && !app.isNullOrBlank()) {
+                    "$app → $dacName · ALSA"
+                } else if (externalMedia.isMusicActive) {
+                    "External App → $dacName · ~${formatSampleRate(externalMedia.systemOutputSampleRateHz)}"
+                } else {
+                    "$dacName · Android ALSA Ready"
+                }
+            }
+            DriverOwner.NONE -> "No USB DAC · Phone Speaker"
         }
 
     val filteredLocalTracks: List<LocalAudioTrack>
@@ -163,6 +260,9 @@ data class NotUappUiState(
             }
         }
 }
+
+private fun formatCompactRate(rateHz: Int): String =
+    if (rateHz % 1000 == 0) "${rateHz / 1000}" else "%.1f".format(rateHz / 1000.0)
 
 fun formatTimeMs(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)

@@ -43,7 +43,15 @@ data class UserAppSettings(
     val gaplessPlayback: Boolean = true,
     val hardwareVolumeControl: Boolean = true,
     val bitPerfectOutput: Boolean = true,
-    val startupVolumeCap: Int = 30
+    val startupVolumeCap: Int = 30,
+    val fullscreenImmersiveMode: Boolean = true,
+    val autoReleaseDacOnFocusLoss: Boolean = true,
+    val autoReleaseOnPause: Boolean = true,
+    val usbDacPresetKey: String = "OFF_BIT_PERFECT",
+    val usbDacCustomBands: List<Float> = listOf(0f, 0f, 0f, 0f, 0f),
+    val speakerPresetKey: String = "BASS_PLUS",
+    val speakerCustomBands: List<Float> = listOf(4.5f, 2.5f, 0f, 0.5f, 1.0f),
+    val lastNonOffUsbPresetKey: String = "HARMAN"
 )
 
 private val Context.notUappDataStore: DataStore<Preferences> by preferencesDataStore(name = "not_uapp_settings")
@@ -60,9 +68,20 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
         val HARDWARE_VOLUME = booleanPreferencesKey("hardware_volume_control")
         val BIT_PERFECT_OUTPUT = booleanPreferencesKey("bit_perfect_output")
         val STARTUP_VOL_CAP = intPreferencesKey("startup_volume_cap")
+        val FULLSCREEN_IMMERSIVE = booleanPreferencesKey("fullscreen_immersive_mode")
+        val AUTO_RELEASE_FOCUS = booleanPreferencesKey("auto_release_dac_on_focus_loss")
+        val AUTO_RELEASE_PAUSE = booleanPreferencesKey("auto_release_on_pause")
+        val USB_DAC_PRESET = stringPreferencesKey("usb_dac_preset")
+        val USB_DAC_CUSTOM_BANDS = stringPreferencesKey("usb_dac_custom_bands")
+        val SPEAKER_PRESET = stringPreferencesKey("speaker_preset")
+        val SPEAKER_CUSTOM_BANDS = stringPreferencesKey("speaker_custom_bands")
+        val LAST_NON_OFF_USB_PRESET = stringPreferencesKey("last_non_off_usb_preset")
     }
 
     val settingsFlow: Flow<UserAppSettings> = dataStore.data.map { prefs ->
+        val bitPerfect = prefs[Keys.BIT_PERFECT_OUTPUT] ?: true
+        val rawUsbPreset = prefs[Keys.USB_DAC_PRESET] ?: if (bitPerfect) "OFF_BIT_PERFECT" else "HARMAN"
+        val effectiveBitPerfect = bitPerfect && rawUsbPreset == "OFF_BIT_PERFECT"
         UserAppSettings(
             theme = AppThemeId.fromKey(prefs[Keys.THEME]),
             autoUsbDspClean = prefs[Keys.AUTO_USB_DSP_CLEAN] ?: true,
@@ -70,8 +89,16 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
             preferOpus48k = prefs[Keys.PREFER_OPUS_48K] ?: true,
             gaplessPlayback = prefs[Keys.GAPLESS_PLAYBACK] ?: true,
             hardwareVolumeControl = prefs[Keys.HARDWARE_VOLUME] ?: true,
-            bitPerfectOutput = prefs[Keys.BIT_PERFECT_OUTPUT] ?: true,
-            startupVolumeCap = (prefs[Keys.STARTUP_VOL_CAP] ?: 30).coerceIn(5, 100)
+            bitPerfectOutput = effectiveBitPerfect,
+            startupVolumeCap = (prefs[Keys.STARTUP_VOL_CAP] ?: 30).coerceIn(5, 100),
+            fullscreenImmersiveMode = prefs[Keys.FULLSCREEN_IMMERSIVE] ?: true,
+            autoReleaseDacOnFocusLoss = prefs[Keys.AUTO_RELEASE_FOCUS] ?: true,
+            autoReleaseOnPause = prefs[Keys.AUTO_RELEASE_PAUSE] ?: true,
+            usbDacPresetKey = if (effectiveBitPerfect) "OFF_BIT_PERFECT" else rawUsbPreset,
+            usbDacCustomBands = parseBands(prefs[Keys.USB_DAC_CUSTOM_BANDS], listOf(0f, 0f, 0f, 0f, 0f)),
+            speakerPresetKey = prefs[Keys.SPEAKER_PRESET] ?: "BASS_PLUS",
+            speakerCustomBands = parseBands(prefs[Keys.SPEAKER_CUSTOM_BANDS], listOf(4.5f, 2.5f, 0f, 0.5f, 1.0f)),
+            lastNonOffUsbPresetKey = prefs[Keys.LAST_NON_OFF_USB_PRESET] ?: "HARMAN"
         )
     }
 
@@ -99,11 +126,64 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
         dataStore.edit { it[Keys.HARDWARE_VOLUME] = enabled }
     }
 
-    suspend fun setBitPerfectOutput(enabled: Boolean) {
-        dataStore.edit { it[Keys.BIT_PERFECT_OUTPUT] = enabled }
+    suspend fun setBitPerfectAndUsbPreset(
+        bitPerfect: Boolean,
+        usbPresetKey: String,
+        lastNonOffKey: String? = null
+    ) {
+        dataStore.edit {
+            it[Keys.BIT_PERFECT_OUTPUT] = bitPerfect
+            it[Keys.USB_DAC_PRESET] = usbPresetKey
+            if (lastNonOffKey != null) {
+                it[Keys.LAST_NON_OFF_USB_PRESET] = lastNonOffKey
+            }
+        }
+    }
+
+    suspend fun setUsbCustomBands(bands: List<Float>) {
+        dataStore.edit {
+            it[Keys.USB_DAC_CUSTOM_BANDS] = serializeBands(bands)
+            it[Keys.USB_DAC_PRESET] = "CUSTOM"
+            it[Keys.LAST_NON_OFF_USB_PRESET] = "CUSTOM"
+            it[Keys.BIT_PERFECT_OUTPUT] = false
+        }
+    }
+
+    suspend fun setSpeakerPreset(presetKey: String) {
+        dataStore.edit { it[Keys.SPEAKER_PRESET] = presetKey }
+    }
+
+    suspend fun setSpeakerCustomBands(bands: List<Float>) {
+        dataStore.edit {
+            it[Keys.SPEAKER_CUSTOM_BANDS] = serializeBands(bands)
+            it[Keys.SPEAKER_PRESET] = "CUSTOM"
+        }
     }
 
     suspend fun setStartupVolumeCap(percent: Int) {
         dataStore.edit { it[Keys.STARTUP_VOL_CAP] = percent.coerceIn(5, 100) }
+    }
+
+    suspend fun setFullscreenImmersiveMode(enabled: Boolean) {
+        dataStore.edit { it[Keys.FULLSCREEN_IMMERSIVE] = enabled }
+    }
+
+    suspend fun setAutoReleaseDacOnFocusLoss(enabled: Boolean) {
+        dataStore.edit { it[Keys.AUTO_RELEASE_FOCUS] = enabled }
+    }
+
+    suspend fun setAutoReleaseOnPause(enabled: Boolean) {
+        dataStore.edit { it[Keys.AUTO_RELEASE_PAUSE] = enabled }
+    }
+
+    companion object {
+        fun serializeBands(bands: List<Float>): String =
+            bands.take(5).joinToString(",") { "%.1f".format(it.coerceIn(-6f, 6f)) }
+
+        fun parseBands(raw: String?, fallback: List<Float>): List<Float> {
+            if (raw.isNullOrBlank()) return fallback
+            val parsed = raw.split(',').mapNotNull { it.trim().toFloatOrNull()?.coerceIn(-6f, 6f) }
+            return if (parsed.size == 5) parsed else fallback
+        }
     }
 }

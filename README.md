@@ -1,6 +1,6 @@
-# not-uapp `v0.1` (`alpha`): Bit-Perfect USB DAC Player & Samsung Dual-Profile DSP
+# not-uapp `v0.2-alpha`: Bit-Perfect USB DAC Player, Native 5-Band PEQ & Samsung Dual-Profile DSP
 
-Dual-profile Samsung audio manager and direct userspace `usbdevfs` bit-perfect USB DAC player (`com.notuapp.audio`) with a live 3-theme **Jetpack Compose Material 3** mobile UI for **Samsung Galaxy M15 5G** (`SM-M156B`, Android 16 / One UI 8.5, MediaTek `mt6835`, non-rooted) + **Kinera Celest Ruyi** (`Realtek USB2.0 Audio`, `VID=0x0BDA`, `PID=0x4BE2`).
+Dual-profile Samsung audio manager and direct userspace `usbdevfs` bit-perfect USB DAC player (`com.notuapp.audio`) with a live 3-theme **Jetpack Compose Material 3** mobile UI, real-time 64-bit native 5-band PEQ, visual 5-stage Signal Flow graph, and automated GitHub Actions CI/Release builds for **Samsung Galaxy M15 5G** (`SM-M156B`, Android 16 / One UI 8.5, MediaTek `mt6835`, non-rooted) + **Kinera Celest Ruyi** (`Realtek USB2.0 Audio`, `VID=0x0BDA`, `PID=0x4BE2`).
 
 ---
 
@@ -14,17 +14,21 @@ Dual-profile Samsung audio manager and direct userspace `usbdevfs` bit-perfect U
 ### Key Technical Pieces (`android-app/`)
 - **Jetpack Compose Multi-Theme UI (`android-app/app/src/main/java/com/notuapp/audio/ui/`)**:
   - **4 Tabs**: `Player`, `Library & YouTube`, `DAC & DSP`, and `Settings` (with collapsible **Advanced USB Debug** drawer for `G1–G5` probes and live diagnostic console).
-  - **3 Live Switchable Themes** persisted via Jetpack Preferences DataStore (`AppPreferencesRepository`):
-    1. **Material 3 Expressive (Android 16)** — berry-plum Now Playing canvas, deep navy Library/DAC/Settings, interactive wavy sine-wave scrubber, giant pastel squircle Play/Pause, vertical pastel 5-band PEQ bars.
-    2. **Midnight Violet Wave** — twilight indigo gradient with calm muted slate-violet accents (`#524B7A` / `#9E97C2`), pure white circular Play button above vertical audio waveform scrubber, floating frosted pill bottom dock.
-    3. **Samsung One UI 8.5 Native** — pure AMOLED black (`#000000`), `26 dp` squircle grouped lists (`#171719`), Samsung Blue (`#3E8BFF`) switches/radio rings, 10-step dotted hardware DAC volume slider, floating translucent capsule bottom tab bar.
-  - **Signal Path Verification Sheet**: Tappable DAC pill opens a 5-stage pipeline sheet displaying live SHA-256 bit-exact proof (`dec == usb`), URB errors, underruns, and 24-bit LSB preservation.
-- **Userspace `usbdevfs` Engine ([usb_audio_engine.cpp](android-app/app/src/main/cpp/usb_audio_engine.cpp))**:
+  - **Fullscreen Immersive Mode**: Hides the 3-button Android navigation bar (`BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE`, toggleable in Settings) for full-bleed playback with adaptive IME and modal bottom-sheet insets.
+  - **3 Live Switchable Themes with Full DSP Parity** persisted via Jetpack Preferences DataStore (`AppPreferencesRepository`):
+    1. **Material 3 Expressive (Android 16)** — berry-plum Now Playing canvas, deep navy Library/DAC/Settings, interactive wavy sine-wave scrubber, giant pastel squircle Play/Pause, draggable vertical pastel 5-band PEQ bars + all 6 presets.
+    2. **Midnight Violet Wave** — twilight indigo gradient with calm muted slate-violet accents (`#524B7A` / `#9E97C2`), pure white circular Play button above vertical audio waveform scrubber, floating frosted pill bottom dock, 6 presets + horizontal 5-band PEQ.
+    3. **Samsung One UI 8.5 Native** — pure AMOLED black (`#000000`), `26 dp` squircle grouped lists (`#171719`), Samsung Blue (`#3E8BFF`) switches/radio rings, 10-step dotted hardware DAC volume slider, 6 presets + grouped 5-band PEQ, floating translucent capsule bottom tab bar.
+  - **Visual 5-Stage Signal Flow Graph & Centered Verification Sheet (`SignalFlowGraph.kt`)**: Displays live route nodes (`Source → Engine/Mixer → DSP/PEQ → USB DAC → Output`), driver ownership (`not-uapp Direct (usbdevfs)` vs `Android System (ALSA)`), optional external app/track detection via `NotUappMediaMonitorService` (`NotificationListenerService`), evenly justified URB error/underrun/24-bit LSB metrics, and live SHA-256 bit-exact proof (`EXACT MATCH` vs `MODIFIED BY PEQ`).
+- **Userspace `usbdevfs` Engine + Native 5-Band Double-Precision Biquad PEQ ([usb_audio_engine.cpp](android-app/app/src/main/cpp/usb_audio_engine.cpp))**:
   - Claims UAC2 Control (`iface=0`) and Headphone AudioStreaming (`iface=2`, `epOut=0x07`), skipping Microphone (`iface=1`, `0x81`).
-  - Uses 16-URB `USBDEVFS_URB_TYPE_ISO` | `USBDEVFS_URB_ISO_ASAP` pipeline (`POLLOUT` + `USBDEVFS_REAPURBNDELAY`), drains in-flight URBs before `setInterface(0)`, locks clock via UAC2 `SET_CUR`/`GET_CUR`, supports **Pause/Resume** (retaining USB clock lock) and **Seek** (`drflac_seek_to_pcm_frame` / `drwav_seek_to_pcm_frame`) with live progress telemetry.
+  - Uses fast-stop 16-URB `USBDEVFS_URB_TYPE_ISO` | `USBDEVFS_URB_ISO_ASAP` pipeline (`poll(15ms)` / drain `poll(5ms)`), locks clock via UAC2 `SET_CUR`/`GET_CUR`, and automatically restores DAC hardware volume (`Feature Unit ID 16`) to **`100%` (`0.0 dB`, unmuted)** before kernel rebind so external apps never inherit muted or quiet hardware gain.
+  - Runs a real-time 5-band double-precision Direct Form II Transposed Biquad PEQ (`60 Hz`, `230 Hz`, `1 kHz`, `3.6 kHz`, `14 kHz` + auto headroom pre-amp) inside `pumpLoop` (`< 40 ms` response) strictly coupled 2-way with **Bit-Perfect Output** (when Bit-Perfect is ON, PEQ is completely bypassed for bit-identical integer transfer).
+  - Proactive DAC auto-release on `AUDIOFOCUS_LOSS`, `Pause` idle grace, and backgrounding while paused, with seamless auto-reclaim and position resume on Play.
   - Built with 16 KB ELF page alignment (`ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON`, `-Wl,-z,max-page-size=16384`, `-Wl,-z,common-page-size=16384`, `useLegacyPackaging = false`, `pageSizeCompat=0` verified on Android 16).
 - **Local Library & FLAC/WAV ([LocalLibraryScanner.kt](android-app/app/src/main/java/com/notuapp/audio/LocalLibraryScanner.kt), [decoders.c](android-app/app/src/main/cpp/decoders.c))**: `MediaStore.Audio.Media` auto-scan prioritizing lossless FLAC/WAV + SAF `OpenDocument` fallback, pure-integer `dr_flac` & `dr_wav` decoding (16/24/32-bit integer) without Android `MediaCodec` float rounding.
 - **YouTube Video & Playlist Share ([YouTubeResolver.kt](android-app/app/src/main/java/com/notuapp/audio/YouTubeResolver.kt), [MediaCodecStreamDecoder.kt](android-app/app/src/main/java/com/notuapp/audio/MediaCodecStreamDecoder.kt))**: `ACTION_SEND` (`text/plain`) + `NewPipeExtractor v0.26.4` single-video and `PlaylistInfo` queue scanning (prefers `itag 251` Opus @ 48 kHz, fallback `itag 140` AAC @ 44.1 kHz with DRC off), streamed directly via `MediaExtractor`/`MediaCodec` into `usbdevfs` (`0` tracks in `AudioFlinger`).
+- **GitHub Actions CI & Release Pipeline ([android-release.yml](.github/workflows/android-release.yml))**: Automatically runs `testDebugUnitTest`, `assembleDebug`, `assembleRelease`, `lintVitalRelease`, 16 KB `llvm-readelf` + `zipalign -c -P 16` verification, and publishes versioned GitHub Releases with APK assets & `SHA256SUMS.txt` on `v*` tag pushes.
 
 ---
 
@@ -96,10 +100,11 @@ adb shell dumpsys package com.notuapp.audio | Select-String -Pattern 'pageSizeCo
 
 ---
 
-## 3. Verification Status (Updated 2026-12-07)
+## 3. Verification Status (Updated 2026-12-10)
 
 | Gate / Test | Status | Observed Evidence |
 | :--- | :---: | :--- |
+| **v0.2-alpha Suite & Live Device Audit** | **PASS** | `gradle testDebugUnitTest` (`13/13` green on Robolectric SDK 35 `390×844`: 2-way `Bit-Perfect ↔ PEQ` coupling, per-profile preset isolation, auto-release on focus loss & background pause + position resume, 3-theme DSP parity, verified One UI 8.5 Samsung indices `0..5`, immersive toggle persistence); `assembleDebug` + `assembleRelease` + `lintVitalRelease` clean; `llvm-readelf -l` all `LOAD` segments `0x4000`; `zipalign -c -P 16` exit `0`; installed on Galaxy M15 (`versionCode=2`, `versionName=0.2-alpha`, `pageSizeCompat=0`); live `G1=PASS`, `G3=PASS`, `G5=DONE` with `HW Volume restored 100% (0.0 dB, unmuted)` → `connect(iface2)=0` → `alsaFileAdded(pcmC1D0p)` in `67 ms`, `0` `mPcm is NULL` errors. |
 | **v0.1 Alpha UI & Verification Suite** | **PASS** | `gradle testDebugUnitTest` (8/8 tests green on Robolectric SDK 35 `390×844`: live 3-theme switcher + DataStore persistence, Player Pause/Resume/Seek/HW Vol/Signal Path/Rebind, YouTube playlist queue, DAC & DSP dual-profile + collapsible G1–G5 debug console); `assembleDebug` + `assembleRelease` + `lintVitalRelease` clean; `llvm-readelf -l` all `LOAD` segments `0x4000`; `zipalign -c -P 16` exit `0` on both APKs. |
 | **Gate T2** (Build & 16 KB Compat) | **PASS** | `app-debug.apk` compiles with `lib/arm64-v8a/libnotuapp_usb.so`; `llvm-readelf -l` all `LOAD` segments `0x4000`; `zipalign -c -P 16` exit `0`; device `pageSizeCompat=0`. |
 | **Gate G1** (Samsung Provider Control) | **PASS** | App toggles `AdaptSoundProvider` (`false -> true -> false`) & `SAContentProvider` (`path=6` EQ=`0`, VolNorm=`0`) via Binder IPC. |

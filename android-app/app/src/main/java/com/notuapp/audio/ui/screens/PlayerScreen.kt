@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -58,13 +59,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.notuapp.audio.AppThemeId
-import com.notuapp.audio.ui.AppTab
+import com.notuapp.audio.DriverOwner
 import com.notuapp.audio.ui.NotUappUiState
 import com.notuapp.audio.ui.components.HiResArtworkCard
 import com.notuapp.audio.ui.components.OneUiSteppedVolumeSlider
+import com.notuapp.audio.ui.components.SignalFlowGraph
 import com.notuapp.audio.ui.components.WaveformProgressScrubber
 import com.notuapp.audio.ui.components.WavyProgressScrubber
-import com.notuapp.audio.ui.formatSampleRate
 import com.notuapp.audio.ui.formatTimeMs
 import com.notuapp.audio.ui.theme.LocalNotUappPalette
 import kotlin.math.roundToInt
@@ -257,6 +258,16 @@ private fun Material3ExpressivePlayer(
                 fontFamily = FontFamily.Monospace,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (state.autoReleasedForSystem) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "DAC auto-released for Android · Tap Play to resume (${formatTimeMs(state.savedResumePositionMs)})",
+                color = p.secondaryAccent,
+                fontSize = 11.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.testTag("banner_auto_released")
             )
         }
 
@@ -514,6 +525,16 @@ private fun MidnightVioletPlayer(
                 overflow = TextOverflow.Ellipsis
             )
         }
+        if (state.autoReleasedForSystem) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "DAC auto-released for Android · Tap Play to resume (${formatTimeMs(state.savedResumePositionMs)})",
+                color = p.secondaryAccent,
+                fontSize = 11.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.testTag("banner_auto_released")
+            )
+        }
 
         Spacer(Modifier.height(20.dp))
 
@@ -714,6 +735,16 @@ private fun SamsungOneUiPlayer(
                 overflow = TextOverflow.Ellipsis
             )
         }
+        if (state.autoReleasedForSystem) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "DAC auto-released for Android · Tap Play to resume (${formatTimeMs(state.savedResumePositionMs)})",
+                color = p.primaryAccent,
+                fontSize = 11.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.testTag("banner_auto_released")
+            )
+        }
 
         Spacer(Modifier.height(14.dp))
 
@@ -834,10 +865,25 @@ private fun SamsungOneUiPlayer(
 @Composable
 fun SignalPathBottomSheet(
     state: NotUappUiState,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onOpenNotificationListenerSettings: () -> Unit = {}
 ) {
     val p = LocalNotUappPalette.current
     val tel = state.telemetry
+
+    val (statusLabel, statusTint) = when {
+        state.driverOwner == DriverOwner.NOT_UAPP_DIRECT && state.bitPerfectActive ->
+            "0 AUDIOFLINGER TRACKS · BIT-PERFECT" to p.statusGreen
+        state.driverOwner == DriverOwner.NOT_UAPP_DIRECT && state.peqEngineActive ->
+            "0 AUDIOFLINGER TRACKS · PEQ (${state.usbDacPreset.label.uppercase()})" to p.primaryAccent
+        state.driverOwner == DriverOwner.ANDROID_ALSA && state.externalMedia.isMusicActive ->
+            "ANDROID ALSA MIXER · ${state.externalMedia.activeAppLabel?.uppercase() ?: "EXTERNAL APP"}" to p.secondaryAccent
+        state.driverOwner == DriverOwner.ANDROID_ALSA ->
+            "USB DAC · ANDROID ALSA STANDBY" to p.secondaryAccent
+        else ->
+            "USB STANDBY · NO EXCLUSIVE LOCK" to p.textMuted
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = p.cardSurface,
@@ -846,101 +892,161 @@ fun SignalPathBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp)
-                .testTag("sheet_signal_path")
+                .padding(bottom = 24.dp)
+                .testTag("sheet_signal_path"),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            // Audit Fix #6: Spacious centered 2-line header (title + centered status pill below)
+            Text(
+                text = "Signal Path & Verification",
+                fontSize = 19.sp,
+                fontWeight = FontWeight.Bold,
+                color = p.textPrimary,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(statusTint.copy(alpha = 0.16f))
+                    .border(1.dp, statusTint.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                    .testTag("sheet_signal_status_pill"),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = statusLabel,
+                    color = statusTint,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            Spacer(Modifier.height(16.dp))
+
+            // Audit Fix #3 & #7: Visual 5-stage Signal Flow Graph
+            SignalFlowGraph(
+                state = state,
+                compact = false,
+                onRequestNotificationAccess = onOpenNotificationListenerSettings
+            )
+
+            Spacer(Modifier.height(14.dp))
+
+            // Evenly justified 3-column metrics strip
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Signal Path & Verification", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = p.textPrimary)
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(p.statusGreen.copy(alpha = 0.16f))
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                    Text(
-                        text = if (state.bitPerfectActive) "0 AUDIOFLINGER TRACKS" else "USB STANDBY",
-                        color = p.statusGreen,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
+                SignalMetricCard("ERRS", tel.urbErrors.toString(), Modifier.weight(1f))
+                SignalMetricCard("UNDERRUNS", tel.underruns.toString(), Modifier.weight(1f))
+                SignalMetricCard("24-BIT LSB", tel.nonZeroLowBits.toString(), Modifier.weight(1f))
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(12.dp))
 
-            val steps = listOf(
-                "1. Source" to "${tel.codecLabel} · ${formatSampleRate(state.sampleRateHz)} / ${state.bitDepth}-bit Stereo",
-                "2. Decoder" to tel.decoderLabel,
-                "3. USB Transport" to "usbdevfs 16-URB ISO ASAP · iface ${tel.ifaceId} alt ${tel.altSetting} (${tel.subslotBytes}B)",
-                "4. DAC Clock Lock" to "${state.dacName} · Clock ID ${tel.clockSourceId} · ${formatSampleRate(state.sampleRateHz)}",
-                "5. Output Gain" to "Hardware FU ID ${tel.featureUnitId} · ${state.hardwareVolumePercent}% (${state.hardwareVolumeDb?.let { "%.1f dB".format(it) } ?: "Direct"})"
-            )
-            steps.forEach { (label, detail) ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(Modifier.size(8.dp).clip(CircleShape).background(p.primaryAccent))
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text(label, color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        Text(detail, color = p.textPrimary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                    }
-                }
+            // Bit-Exact SHA-256 Proof box
+            val (proofLabel, proofColor) = when {
+                state.peqEngineActive && tel.running -> "MODIFIED BY PEQ" to p.primaryAccent
+                tel.exactMatch -> "EXACT MATCH" to p.statusGreen
+                else -> "AWAITING STREAM" to p.textMuted
             }
-
-            Spacer(Modifier.height(14.dp))
-
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
                     .background(p.cardSurfaceElevated)
-                    .padding(14.dp)
+                    .padding(14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Bit-Exact SHA-256 Proof", color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Icon(
-                            Icons.Rounded.CheckCircle,
-                            contentDescription = null,
-                            tint = if (tel.exactMatch) p.statusGreen else p.textMuted,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Text(
-                            text = if (tel.exactMatch) "EXACT MATCH" else "AWAITING STREAM",
-                            color = if (tel.exactMatch) p.statusGreen else p.textMuted,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "ERRS: ${tel.urbErrors}  ·  UNDERRUNS: ${tel.underruns}  ·  LOW-BITS: ${tel.nonZeroLowBits}",
-                    color = p.textSecondary,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace
+                    text = "Bit-Exact SHA-256 Proof",
+                    color = p.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center
                 )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = proofColor,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = proofLabel,
+                        color = proofColor,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
                 if (tel.decHash.isNotBlank()) {
-                    Spacer(Modifier.height(6.dp))
-                    Text("DEC: ${tel.decHash.take(24)}…", color = p.textMuted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                    Text("USB: ${tel.usbHash.take(24)}…", color = p.textMuted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "DEC: ${tel.decHash.take(28)}…",
+                        color = p.textMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = "USB: ${tel.usbHash.take(28)}…",
+                        color = p.textMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        textAlign = TextAlign.Center
+                    )
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SignalMetricCard(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalNotUappPalette.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(p.cardSurfaceElevated)
+            .padding(horizontal = 8.dp, vertical = 10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = label,
+            color = p.textMuted,
+            fontSize = 9.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+            maxLines = 1
+        )
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = value,
+            color = p.textPrimary,
+            fontSize = 13.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center,
+            maxLines = 1
+        )
     }
 }

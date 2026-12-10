@@ -24,6 +24,7 @@ class UsbAudioSession(private val context: Context) {
     private var conn: UsbDeviceConnection? = null
     private var controlIface: UsbInterface? = null
     private var playbackIface: UsbInterface? = null
+    private var lastAppliedVolPercent: Int = -1
     var topology: Uac2Topology? = null
         private set
     var currentSampleRate: Int = 0
@@ -34,6 +35,8 @@ class UsbAudioSession(private val context: Context) {
         private set
     var currentVolumeDb: Double? = -46.1
         private set
+    val isExclusiveClaimed: Boolean
+        get() = conn != null
     val connectedDeviceName: String?
         get() = device?.productName ?: findRuyiDevice()?.productName
 
@@ -94,11 +97,12 @@ class UsbAudioSession(private val context: Context) {
         controlIface = ctlIf
         playbackIface = pbIf
         topology = parsed
+        lastAppliedVolPercent = -1
         SamsungDspController.exclusiveActive = true
 
         // Apply safe initial hardware volume cap if Feature Unit supports volume
         if (parsed.featureUnitVolWritable) {
-            setVolumePercent(initialVolumeCap.coerceIn(5, 100))
+            setVolumePercent(initialVolumeCap.coerceIn(5, 100), force = true)
         }
         return parsed
     }
@@ -169,12 +173,15 @@ class UsbAudioSession(private val context: Context) {
     }
 
     @Synchronized
-    fun setVolumePercent(percent: Int): Double? {
+    fun setVolumePercent(percent: Int, force: Boolean = false): Double? {
         val clamped = percent.coerceIn(0, 100)
         currentVolumePercent = clamped
         val c = conn ?: return null
         val top = topology ?: return null
         if (!top.featureUnitVolWritable || top.playbackFeatureUnitId <= 0) return null
+        if (!force && clamped == lastAppliedVolPercent && currentVolumeDb != null) {
+            return currentVolumeDb
+        }
 
         val minRaw = top.volumeMinRaw
         val maxRaw = top.volumeMaxRaw
@@ -194,9 +201,56 @@ class UsbAudioSession(private val context: Context) {
             c.controlTransfer(0x21, 0x01, 0x0102, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, muteBytes, 1, 500)
             c.controlTransfer(0x21, 0x01, 0x0100, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, muteBytes, 1, 500)
         }
+        lastAppliedVolPercent = clamped
         Log.i(TAG, "HW Volume $clamped% -> raw=$targetRaw (${targetRaw / 256.0} dB) ret=[ch0=$ch0,ch1=$ch1,ch2=$ch2]")
         currentVolumeDb = targetRaw / 256.0
         return currentVolumeDb
+    }
+
+    private fun restoreHardwareVolumeForAlsa(c: UsbDeviceConnection, top: Uac2Topology) {
+        if (!top.featureUnitVolWritable || top.playbackFeatureUnitId <= 0) return
+        val maxRaw = top.volumeMaxRaw
+        val bytes = byteArrayOf((maxRaw and 0xFF).toByte(), ((maxRaw shr 8) and 0xFF).toByte())
+        val ch1 = c.controlTransfer(0x21, 0x01, 0x0201, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, bytes, 2, 500)
+        val ch2 = c.controlTransfer(0x21, 0x01, 0x0202, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, bytes, 2, 500)
+        val ch0 = c.controlTransfer(0x21, 0x01, 0x0200, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, bytes, 2, 500)
+        if (top.featureUnitMuteWritable) {
+            val unmuteBytes = byteArrayOf(0)
+            c.controlTransfer(0x21, 0x01, 0x0101, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, unmuteBytes, 1, 500)
+            c.controlTransfer(0x21, 0x01, 0x0102, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, unmuteBytes, 1, 500)
+            c.controlTransfer(0x21, 0x01, 0x0100, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, unmuteBytes, 1, 500)
+        }
+        Log.i(TAG, "HW Volume restored 100% (${maxRaw / 256.0} dB, unmuted) for Android ALSA ret=[ch0=$ch0,ch1=$ch1,ch2=$ch2]")
+    }
+
+    @Synchronized
+    fun getHardwareInfo(): DacHardwareInfo {
+        val dev = device ?: findRuyiDevice()
+        val top = topology
+        val connected = dev != null || conn != null
+        val speedLabel = when (top?.busSpeed) {
+            5 -> "5G SuperSpeed"
+            3 -> "480M High-Speed"
+            2 -> "12M Full-Speed"
+            else -> if (connected) "USB 2.0" else "--"
+        }
+        return DacHardwareInfo(
+            connected = connected,
+            deviceName = dev?.productName?.takeIf { it.isNotBlank() } ?: if (connected) "Kinera Celest Ruyi" else "No USB DAC",
+            vid = dev?.vendorId ?: 0,
+            pid = dev?.productId ?: 0,
+            busSpeedLabel = speedLabel,
+            isExclusiveClaimed = conn != null,
+            ifaceId = currentAlt?.ifaceId ?: top?.playbackIfaceId ?: -1,
+            altSetting = currentAlt?.altSetting ?: -1,
+            clockSourceId = top?.playbackClockSourceId ?: -1,
+            supportedRates = top?.supportedRates ?: emptyList(),
+            featureUnitId = top?.playbackFeatureUnitId ?: -1,
+            volMinDb = top?.takeIf { it.featureUnitVolWritable }?.let { it.volumeMinRaw / 256.0 },
+            volMaxDb = top?.takeIf { it.featureUnitVolWritable }?.let { it.volumeMaxRaw / 256.0 },
+            currentSampleRate = currentSampleRate,
+            currentBitDepth = currentAlt?.bitResolution ?: 0
+        )
     }
 
     fun getFd(): Int = conn?.fileDescriptor ?: -1
@@ -209,9 +263,15 @@ class UsbAudioSession(private val context: Context) {
         val c = conn
         val pb = playbackIface
         val ctl = controlIface
+        val top = topology
         val rebindMsg = StringBuilder()
 
         if (c != null) {
+            // Audit Fix A2: Restore DAC hardware volume to 100% (0.0 dB, unmuted) BEFORE releasing
+            // control interface so Android ALSA / external apps do not inherit muted or low HW gain.
+            if (tryRebind && top != null) {
+                runCatching { restoreHardwareVolumeForAlsa(c, top) }
+            }
             val fd = c.fileDescriptor
             pb?.let {
                 runCatching {
@@ -238,6 +298,7 @@ class UsbAudioSession(private val context: Context) {
         device = null
         controlIface = null
         playbackIface = null
+        lastAppliedVolPercent = -1
         currentSampleRate = 0
         currentAlt = null
         SamsungDspController.exclusiveActive = false
