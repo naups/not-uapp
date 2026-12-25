@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 private sealed class ResumeTarget {
-    data class LocalTrackTarget(val track: LocalAudioTrack, val trackId: String) : ResumeTarget()
+    data class LocalTrackTarget(val track: LocalAudioTrack, override val trackId: String) : ResumeTarget()
     data class LocalUriTarget(val uri: Uri, val displayName: String) : ResumeTarget()
     data class LocalPathTarget(val path: String) : ResumeTarget()
     data class YouTubeTarget(val url: String) : ResumeTarget()
@@ -42,7 +42,7 @@ private sealed class ResumeTarget {
     val sourceType: PlaybackSourceType
         get() = if (this is YouTubeTarget) PlaybackSourceType.YOUTUBE else PlaybackSourceType.LOCAL_FILE
 
-    val trackId: String
+    open val trackId: String
         get() = when (this) {
             is LocalTrackTarget -> trackId
             is LocalUriTarget -> uri.toString()
