@@ -281,16 +281,22 @@ private fun LiveDacHardwareStatusCard(
 private fun DspPresetChipRow(
     selectedPreset: DspEqPreset,
     onSelectPreset: (DspEqPreset) -> Unit,
+    includeBitPerfectBypass: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val p = LocalNotUappPalette.current
+    val options = if (includeBitPerfectBypass) {
+        DspEqPreset.entries
+    } else {
+        DspEqPreset.entries.filterNot { it == DspEqPreset.OFF_BIT_PERFECT }
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        DspEqPreset.entries.forEach { preset ->
+        options.forEach { preset ->
             val selected = selectedPreset == preset
             val chipBg = when {
                 selected && preset == DspEqPreset.OFF_BIT_PERFECT -> p.statusGreen.copy(alpha = 0.24f)
@@ -328,6 +334,18 @@ private fun DspPresetChipRow(
 }
 
 @Composable
+private fun PeqDisabledNote(dspProfile: DspProfileMode) {
+    if (dspProfile != DspProfileMode.PHONE_SPEAKER) return
+    val p = LocalNotUappPalette.current
+    Spacer(Modifier.height(6.dp))
+    Text(
+        text = "5-band native PEQ applies to USB DAC direct playback. Use presets above for Samsung SoundAlive.",
+        color = p.textMuted,
+        fontSize = 10.sp
+    )
+}
+
+@Composable
 private fun CouplingStatusNote(state: NotUappUiState) {
     val p = LocalNotUappPalette.current
     val isUsb = state.dspProfile == DspProfileMode.USB_DAC
@@ -356,7 +374,8 @@ private fun HorizontalFiveBandPeqSliders(
     thumbColor: Color,
     activeTrackColor: Color,
     inactiveTrackColor: Color,
-    tagPrefix: String
+    tagPrefix: String,
+    enabled: Boolean = true
 ) {
     val p = LocalNotUappPalette.current
     val labels = DspEqPreset.PEQ_BAND_LABELS
@@ -375,7 +394,11 @@ private fun HorizontalFiveBandPeqSliders(
                 )
                 Slider(
                     value = gain,
-                    onValueChange = { onBandChange(idx, it) },
+                    onValueChange = {
+                        val snapped = ((it.coerceIn(-6f, 6f) * 2f).let { v -> kotlin.math.round(v) }) / 2f
+                        if (snapped != gain) onBandChange(idx, snapped)
+                    },
+                    enabled = enabled,
                     valueRange = -6f..6f,
                     modifier = Modifier
                         .weight(1f)
@@ -486,8 +509,14 @@ private fun M3ExpressiveDacDsp(
                     .padding(horizontal = 12.dp, vertical = 5.dp)
             ) {
                 Text(
-                    text = if (state.peqEngineActive) "PEQ ACTIVE" else if (state.bitPerfectActive) "BIT-PERFECT" else "DIRECT ENGINE",
-                    color = if (state.bitPerfectActive) p.statusGreen else p.secondaryAccent,
+                    text = when {
+                        state.driverOwner == DriverOwner.NOT_UAPP_DIRECT && state.peqEngineActive -> "PEQ ACTIVE"
+                        state.driverOwner == DriverOwner.NOT_UAPP_DIRECT && state.bitPerfectActive -> "BIT-PERFECT"
+                        state.driverOwner == DriverOwner.NOT_UAPP_DIRECT -> "DIRECT ENGINE"
+                        state.driverOwner == DriverOwner.ANDROID_ALSA -> "ALSA SHARED"
+                        else -> "STANDBY"
+                    },
+                    color = if (state.driverOwner == DriverOwner.NOT_UAPP_DIRECT && state.bitPerfectActive) p.statusGreen else p.secondaryAccent,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold
@@ -554,7 +583,11 @@ private fun M3ExpressiveDacDsp(
                 }
             }
             Spacer(Modifier.height(12.dp))
-            DspPresetChipRow(selectedPreset = state.dspPreset, onSelectPreset = onSelectPreset)
+            DspPresetChipRow(
+                selectedPreset = state.dspPreset,
+                onSelectPreset = onSelectPreset,
+                includeBitPerfectBypass = state.dspProfile == DspProfileMode.USB_DAC
+            )
             Spacer(Modifier.height(14.dp))
             ExpressiveVerticalPeq(
                 bandsDb = state.peqBandsDb,
@@ -562,8 +595,10 @@ private fun M3ExpressiveDacDsp(
                 pinkAccent = p.primaryAccent,
                 blueAccent = p.secondaryAccent,
                 trackColor = Color(0xFF071329),
-                textColor = p.textPrimary
+                textColor = p.textPrimary,
+                enabled = state.dspProfile == DspProfileMode.USB_DAC
             )
+            PeqDisabledNote(state.dspProfile)
             Spacer(Modifier.height(10.dp))
             CouplingStatusNote(state = state)
         }
@@ -670,7 +705,11 @@ private fun MidnightVioletDacDsp(
                 }
             }
             Spacer(Modifier.height(12.dp))
-            DspPresetChipRow(selectedPreset = state.dspPreset, onSelectPreset = onSelectPreset)
+            DspPresetChipRow(
+                selectedPreset = state.dspPreset,
+                onSelectPreset = onSelectPreset,
+                includeBitPerfectBypass = state.dspProfile == DspProfileMode.USB_DAC
+            )
             Spacer(Modifier.height(10.dp))
             HorizontalFiveBandPeqSliders(
                 bandsDb = state.peqBandsDb,
@@ -678,8 +717,10 @@ private fun MidnightVioletDacDsp(
                 thumbColor = Color.White,
                 activeTrackColor = p.primaryAccent,
                 inactiveTrackColor = p.cardSurfaceElevated,
-                tagPrefix = "violet"
+                tagPrefix = "violet",
+                enabled = state.dspProfile == DspProfileMode.USB_DAC
             )
+            PeqDisabledNote(state.dspProfile)
             Spacer(Modifier.height(6.dp))
             CouplingStatusNote(state = state)
         }
@@ -838,7 +879,11 @@ private fun SamsungOneUiDacDsp(
             }
             HorizontalDivider(color = p.divider, modifier = Modifier.padding(horizontal = 16.dp))
             Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
-                DspPresetChipRow(selectedPreset = state.dspPreset, onSelectPreset = onSelectPreset)
+                DspPresetChipRow(
+                    selectedPreset = state.dspPreset,
+                    onSelectPreset = onSelectPreset,
+                    includeBitPerfectBypass = state.dspProfile == DspProfileMode.USB_DAC
+                )
                 Spacer(Modifier.height(10.dp))
                 HorizontalFiveBandPeqSliders(
                     bandsDb = state.peqBandsDb,
@@ -846,8 +891,10 @@ private fun SamsungOneUiDacDsp(
                     thumbColor = Color.White,
                     activeTrackColor = p.primaryAccent,
                     inactiveTrackColor = Color(0xFF2B2B32),
-                    tagPrefix = "oneui"
+                    tagPrefix = "oneui",
+                    enabled = state.dspProfile == DspProfileMode.USB_DAC
                 )
+                PeqDisabledNote(state.dspProfile)
                 Spacer(Modifier.height(4.dp))
                 CouplingStatusNote(state = state)
             }

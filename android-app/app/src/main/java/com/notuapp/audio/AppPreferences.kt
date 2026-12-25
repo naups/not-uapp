@@ -2,14 +2,19 @@ package com.notuapp.audio
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import java.io.IOException
+import java.util.Locale
 
 enum class AppThemeId(val storageKey: String, val displayName: String, val subtitle: String) {
     MATERIAL_3_EXPRESSIVE(
@@ -54,7 +59,10 @@ data class UserAppSettings(
     val lastNonOffUsbPresetKey: String = "HARMAN"
 )
 
-private val Context.notUappDataStore: DataStore<Preferences> by preferencesDataStore(name = "not_uapp_settings")
+private val Context.notUappDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "not_uapp_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
     constructor(context: Context) : this(context.applicationContext.notUappDataStore)
@@ -78,7 +86,11 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
         val LAST_NON_OFF_USB_PRESET = stringPreferencesKey("last_non_off_usb_preset")
     }
 
-    val settingsFlow: Flow<UserAppSettings> = dataStore.data.map { prefs ->
+    val settingsFlow: Flow<UserAppSettings> = dataStore.data
+        .catch { e ->
+            if (e is IOException) emit(emptyPreferences()) else throw e
+        }
+        .map { prefs ->
         val bitPerfect = prefs[Keys.BIT_PERFECT_OUTPUT] ?: true
         val rawUsbPreset = prefs[Keys.USB_DAC_PRESET] ?: if (bitPerfect) "OFF_BIT_PERFECT" else "HARMAN"
         val effectiveBitPerfect = bitPerfect && rawUsbPreset == "OFF_BIT_PERFECT"
@@ -178,7 +190,7 @@ class AppPreferencesRepository(private val dataStore: DataStore<Preferences>) {
 
     companion object {
         fun serializeBands(bands: List<Float>): String =
-            bands.take(5).joinToString(",") { "%.1f".format(it.coerceIn(-6f, 6f)) }
+            bands.take(5).joinToString(",") { String.format(Locale.US, "%.1f", it.coerceIn(-6f, 6f)) }
 
         fun parseBands(raw: String?, fallback: List<Float>): List<Float> {
             if (raw.isNullOrBlank()) return fallback

@@ -9,6 +9,7 @@ import com.notuapp.audio.ResolvedYouTubePlaylist
 import com.notuapp.audio.SamsungDspSnapshot
 import com.notuapp.audio.UserAppSettings
 import com.notuapp.audio.YouTubeTrackItem
+import java.util.Locale
 
 enum class AppTab(val label: String, val tag: String) {
     PLAYER("Player", "tab_player"),
@@ -24,38 +25,8 @@ enum class LibraryFilter(val label: String) {
     FOLDERS("Folders")
 }
 
-enum class DspProfileMode(val label: String) {
-    USB_DAC("USB DAC"),
-    PHONE_SPEAKER("Phone Speaker")
-}
-
-/**
- * 6 presets shared identically across all 3 UI themes.
- * Samsung SoundAlive indices verified live on One UI 8.5 (SM-M156B):
- *   0=Balanced, 1=Bass Boost, 2=Smooth, 3=Dynamic, 4=Clear (Vocal), 5=Custom.
- * Native C++ 5-band PEQ frequencies: 60 Hz (LS), 230 Hz, 1 kHz, 3.6 kHz, 14 kHz (HS).
- */
-enum class DspEqPreset(
-    val label: String,
-    val samsungPresetIndex: Int,
-    val gainsDb: List<Float>,
-    val isBitPerfectBypass: Boolean = false
-) {
-    OFF_BIT_PERFECT("Off (Bit-Perfect)", 0, listOf(0f, 0f, 0f, 0f, 0f), isBitPerfectBypass = true),
-    FLAT("Flat", 0, listOf(0f, 0f, 0f, 0f, 0f)),
-    HARMAN("Harman", 2, listOf(2.5f, 0.5f, 0.0f, 1.5f, 2.0f)),
-    VOCAL("Vocal", 4, listOf(-1.5f, 0.5f, 2.5f, 3.0f, 1.0f)),
-    BASS_PLUS("Bass+", 1, listOf(4.5f, 2.5f, 0.0f, 0.5f, 1.0f)),
-    CUSTOM("Custom", 5, listOf(0f, 0f, 0f, 0f, 0f));
-
-    companion object {
-        val PEQ_BAND_LABELS = listOf("60Hz", "230Hz", "1kHz", "3.6kHz", "14kHz")
-
-        fun fromKey(key: String?, fallback: DspEqPreset): DspEqPreset {
-            return entries.firstOrNull { it.name.equals(key, ignoreCase = true) } ?: fallback
-        }
-    }
-}
+typealias DspProfileMode = com.notuapp.audio.DspProfileMode
+typealias DspEqPreset = com.notuapp.audio.DspEqPreset
 
 enum class PlaybackSourceType {
     IDLE,
@@ -72,13 +43,14 @@ data class SignalPathTelemetry(
     val nonZeroLowBits: Long = 0L,
     val exactMatch: Boolean = false,
     val peqActive: Boolean = false,
+    val disconnected: Boolean = false,
     val decHash: String = "",
     val usbHash: String = "",
-    val ifaceId: Int = 2,
-    val altSetting: Int = 0,
+    val ifaceId: Int = -1,
+    val altSetting: Int = -1,
     val subslotBytes: Int = 0,
-    val clockSourceId: Int = 30,
-    val featureUnitId: Int = 16,
+    val clockSourceId: Int = -1,
+    val featureUnitId: Int = -1,
     val codecLabel: String = "Standby",
     val decoderLabel: String = "Idle"
 ) {
@@ -98,6 +70,7 @@ data class SignalPathTelemetry(
                 nonZeroLowBits = tokens["lowBits"]?.toLongOrNull() ?: previous.nonZeroLowBits,
                 exactMatch = tokens["exactMatch"] == "true",
                 peqActive = tokens["peqActive"] == "true",
+                disconnected = tokens["disconnected"] == "true",
                 decHash = tokens["dec"] ?: previous.decHash,
                 usbHash = tokens["usb"] ?: previous.usbHash
             )
@@ -128,6 +101,7 @@ data class NotUappUiState(
     val sampleRateHz: Int = 0,
     val bitDepth: Int = 0,
     val bitPerfectActive: Boolean = false,
+    val bitPerfectCapable: Boolean = false,
     val sourceType: PlaybackSourceType = PlaybackSourceType.IDLE,
     val trackTitle: String = "Ready for Direct USB",
     val trackArtist: String = "Connect USB DAC or select a track",
@@ -262,16 +236,16 @@ data class NotUappUiState(
 }
 
 private fun formatCompactRate(rateHz: Int): String =
-    if (rateHz % 1000 == 0) "${rateHz / 1000}" else "%.1f".format(rateHz / 1000.0)
+    if (rateHz % 1000 == 0) "${rateHz / 1000}" else String.format(Locale.US, "%.1f", rateHz / 1000.0)
 
 fun formatTimeMs(ms: Long): String {
     val totalSec = (ms / 1000L).coerceAtLeast(0L)
     val min = totalSec / 60L
     val sec = totalSec % 60L
-    return "%02d:%02d".format(min, sec)
+    return String.format(Locale.US, "%02d:%02d", min, sec)
 }
 
 fun formatSampleRate(rateHz: Int): String {
     if (rateHz <= 0) return "-- kHz"
-    return if (rateHz % 1000 == 0) "${rateHz / 1000} kHz" else "%.1f kHz".format(rateHz / 1000.0)
+    return if (rateHz % 1000 == 0) "${rateHz / 1000} kHz" else String.format(Locale.US, "%.1f kHz", rateHz / 1000.0)
 }

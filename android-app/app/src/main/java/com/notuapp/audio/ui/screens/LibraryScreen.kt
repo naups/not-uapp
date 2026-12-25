@@ -27,6 +27,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Folder
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -81,6 +83,7 @@ fun LibraryScreen(
     onPlayLocalTrack: (LocalAudioTrack) -> Unit,
     onPlayYouTubeItem: (YouTubeTrackItem, Boolean) -> Unit,
     onPlayPlaylistAll: (Boolean) -> Unit,
+    onClearScannedPlaylist: () -> Unit = {},
     onToggleFavorite: (String) -> Unit,
     onTogglePlayPause: () -> Unit,
     onSkipNext: () -> Unit,
@@ -140,31 +143,15 @@ fun LibraryScreen(
                             }
                         }
                         Spacer(Modifier.height(12.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            listOf(LibraryFilter.SONGS, LibraryFilter.YOUTUBE, LibraryFilter.FOLDERS).forEach { f ->
-                                val selected = state.libraryFilter == f
-                                Box(
-                                    modifier = Modifier
-                                        .testTag("filter_${f.name.lowercase()}")
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(if (selected) p.secondaryAccent else Color(0xFF071329))
-                                        .clickable { onSelectFilter(f) }
-                                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                                ) {
-                                    Text(
-                                        text = f.label.uppercase(),
-                                        color = if (selected) p.onSecondaryAccent else p.textPrimary,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        }
+                        LibraryFilterChipRow(
+                            selectedFilter = state.libraryFilter,
+                            onSelectFilter = onSelectFilter,
+                            selectedBg = p.secondaryAccent,
+                            unselectedBg = Color(0xFF071329),
+                            selectedText = p.onSecondaryAccent,
+                            unselectedText = p.textPrimary,
+                            uppercase = true
+                        )
                     }
                 }
                 AppThemeId.MIDNIGHT_VIOLET_WAVE -> {
@@ -229,31 +216,15 @@ fun LibraryScreen(
                             )
                         }
                         Spacer(Modifier.height(12.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            LibraryFilter.entries.forEach { f ->
-                                val selected = state.libraryFilter == f
-                                Box(
-                                    modifier = Modifier
-                                        .testTag("filter_${f.name.lowercase()}")
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .background(if (selected) p.primaryAccent else Color.Transparent)
-                                        .clickable { onSelectFilter(f) }
-                                        .padding(horizontal = 14.dp, vertical = 6.dp)
-                                ) {
-                                    Text(
-                                        text = if (f == LibraryFilter.SONGS) "All Tracks" else f.label,
-                                        color = if (selected) Color.White else p.textSecondary,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-                                    )
-                                }
-                            }
-                        }
+                        LibraryFilterChipRow(
+                            selectedFilter = state.libraryFilter,
+                            onSelectFilter = onSelectFilter,
+                            selectedBg = p.primaryAccent,
+                            unselectedBg = Color.Transparent,
+                            selectedText = Color.White,
+                            unselectedText = p.textSecondary,
+                            songsLabel = "All Tracks"
+                        )
                     }
                 }
                 AppThemeId.SAMSUNG_ONE_UI_85 -> {
@@ -281,6 +252,15 @@ fun LibraryScreen(
                             onSubmit = onSubmitYouTube,
                             isLoading = state.isResolvingYouTube,
                             modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        LibraryFilterChipRow(
+                            selectedFilter = state.libraryFilter,
+                            onSelectFilter = onSelectFilter,
+                            selectedBg = p.primaryAccent,
+                            unselectedBg = p.cardSurface,
+                            selectedText = p.onPrimaryAccent,
+                            unselectedText = p.textSecondary
                         )
                     }
                 }
@@ -326,7 +306,7 @@ fun LibraryScreen(
                                 title = "FLAC / WAV Lossless",
                                 subtitle = "${state.localTracks.count { it.isLossless }} lossless files · Bit-Perfect Direct",
                                 subtitleTint = p.primaryAccent,
-                                tag = "filter_hires",
+                                tag = "source_hires",
                                 onClick = { onSelectFilter(LibraryFilter.HIRES) }
                             )
                             HorizontalDivider(color = p.divider, modifier = Modifier.padding(horizontal = 16.dp))
@@ -336,7 +316,7 @@ fun LibraryScreen(
                                 title = "YouTube Audio Stream",
                                 subtitle = if (state.settings.preferOpus48k) "Opus 251 · 48 kHz Direct" else "AAC 140 · 44.1 kHz Direct",
                                 subtitleTint = p.textSecondary,
-                                tag = "filter_youtube",
+                                tag = "source_youtube",
                                 onClick = { onSelectFilter(LibraryFilter.YOUTUBE) }
                             )
                             HorizontalDivider(color = p.divider, modifier = Modifier.padding(horizontal = 16.dp))
@@ -353,72 +333,94 @@ fun LibraryScreen(
                     }
                 }
 
-                // Scanned YouTube Playlist Card (if loaded)
-                state.scannedPlaylist?.let { playlist ->
+                if (state.isScanningLibrary) {
                     item {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(p.cardCornerRadius))
-                                .background(p.cardSurface)
-                                .border(
-                                    width = if (p.cardBorder.alpha > 0f) 1.dp else 0.dp,
-                                    color = p.cardBorder,
-                                    shape = RoundedCornerShape(p.cardCornerRadius)
-                                )
-                                .padding(14.dp)
-                                .testTag("card_scanned_playlist")
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(playlist.title, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text("${playlist.items.size} tracks · ${playlist.uploader}", color = p.textSecondary, fontSize = 12.sp)
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(999.dp))
-                                            .background(p.primaryAccent)
-                                            .testTag("btn_play_playlist")
-                                            .clickable { onPlayPlaylistAll(false) }
-                                            .padding(horizontal = 14.dp, vertical = 7.dp)
-                                    ) {
-                                        Text("Play All", color = p.onPrimaryAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                                    }
-                                    Box(
-                                        modifier = Modifier
-                                            .size(34.dp)
-                                            .clip(CircleShape)
-                                            .background(p.cardSurfaceElevated)
-                                            .clickable { onPlayPlaylistAll(true) },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(Icons.Rounded.Shuffle, contentDescription = "Shuffle playlist", tint = p.textPrimary, modifier = Modifier.size(16.dp))
-                                    }
-                                }
-                            }
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp).testTag("indicator_scanning"),
+                                strokeWidth = 2.dp,
+                                color = p.accentForeground
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Scanning local library...", color = p.textSecondary, fontSize = 12.sp)
                         }
-                    }
-                    itemsIndexed(playlist.items) { idx, yt ->
-                        TrackListRow(
-                            title = yt.title,
-                            subtitle = "${idx + 1}. ${yt.uploader} · ${formatTimeMs(yt.durationMs)}",
-                            badge = if (state.settings.preferOpus48k) "OPUS" else "AAC",
-                            isFav = "yt_${yt.url}" in state.favoriteTrackIds,
-                            onClick = { onPlayYouTubeItem(yt, true) },
-                            onToggleFav = { onToggleFavorite("yt_${yt.url}") }
-                        )
                     }
                 }
 
                 // Filter-specific content
                 when (state.libraryFilter) {
                     LibraryFilter.YOUTUBE -> {
-                        if (state.scannedPlaylist == null) {
+                        val playlist = state.scannedPlaylist
+                        if (playlist != null) {
+                            item {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(p.cardCornerRadius))
+                                        .background(p.cardSurface)
+                                        .border(
+                                            width = if (p.cardBorder.alpha > 0f) 1.dp else 0.dp,
+                                            color = p.cardBorder,
+                                            shape = RoundedCornerShape(p.cardCornerRadius)
+                                        )
+                                        .padding(14.dp)
+                                        .testTag("card_scanned_playlist")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(playlist.title, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text("${playlist.items.size} tracks · ${playlist.uploader}", color = p.textSecondary, fontSize = 12.sp)
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .background(p.primaryAccent)
+                                                    .testTag("btn_play_playlist")
+                                                    .clickable { onPlayPlaylistAll(false) }
+                                                    .padding(horizontal = 14.dp, vertical = 7.dp)
+                                            ) {
+                                                Text("Play All", color = p.onPrimaryAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(34.dp)
+                                                    .clip(CircleShape)
+                                                    .background(p.cardSurfaceElevated)
+                                                    .clickable { onPlayPlaylistAll(true) },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(Icons.Rounded.Shuffle, contentDescription = "Shuffle playlist", tint = p.textPrimary, modifier = Modifier.size(16.dp))
+                                            }
+                                            IconButton(
+                                                onClick = onClearScannedPlaylist,
+                                                modifier = Modifier.size(34.dp).testTag("btn_clear_playlist")
+                                            ) {
+                                                Icon(Icons.Rounded.Close, contentDescription = "Dismiss playlist", tint = p.textSecondary, modifier = Modifier.size(16.dp))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            itemsIndexed(playlist.items) { idx, yt ->
+                                TrackListRow(
+                                    title = yt.title,
+                                    subtitle = "${idx + 1}. ${yt.uploader} · ${formatTimeMs(yt.durationMs)}",
+                                    badge = if (state.settings.preferOpus48k) "OPUS" else "AAC",
+                                    isFav = "yt_${yt.url}" in state.favoriteTrackIds,
+                                    onClick = { onPlayYouTubeItem(yt, true) },
+                                    onToggleFav = { onToggleFavorite("yt_${yt.url}") }
+                                )
+                            }
+                        } else {
                             item {
                                 EmptyActionCard(
                                     title = "YouTube Video & Playlist Direct",
@@ -464,7 +466,7 @@ fun LibraryScreen(
                                     onClick = {
                                         folderTracks.firstOrNull()?.let(onPlayLocalTrack)
                                     },
-                                    onToggleFav = {}
+                                    onToggleFav = null
                                 )
                             }
                         }
@@ -536,7 +538,7 @@ fun LibraryScreen(
                     .background(p.cardSurfaceElevated),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Rounded.Album, contentDescription = null, tint = p.primaryAccent, modifier = Modifier.size(20.dp))
+                Icon(Icons.Rounded.Album, contentDescription = null, tint = p.accentForeground, modifier = Modifier.size(20.dp))
             }
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -716,7 +718,7 @@ private fun TrackListRow(
     badge: String,
     isFav: Boolean,
     onClick: () -> Unit,
-    onToggleFav: () -> Unit
+    onToggleFav: (() -> Unit)?
 ) {
     val p = LocalNotUappPalette.current
     val bgColor = if (p.themeId == AppThemeId.MIDNIGHT_VIOLET_WAVE) Color.Transparent else p.cardSurface
@@ -751,13 +753,54 @@ private fun TrackListRow(
         ) {
             Text(badge, color = p.secondaryAccent, fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
         }
-        IconButton(onClick = onToggleFav, modifier = Modifier.size(34.dp)) {
-            Icon(
-                imageVector = if (isFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                contentDescription = "Favorite track",
-                tint = if (isFav) p.primaryAccent else p.textMuted,
-                modifier = Modifier.size(18.dp)
-            )
+        if (onToggleFav != null) {
+            IconButton(onClick = onToggleFav, modifier = Modifier.size(34.dp)) {
+                Icon(
+                    imageVector = if (isFav) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                    contentDescription = "Favorite track",
+                    tint = if (isFav) p.accentForeground else p.textMuted,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryFilterChipRow(
+    selectedFilter: LibraryFilter,
+    onSelectFilter: (LibraryFilter) -> Unit,
+    selectedBg: Color,
+    unselectedBg: Color,
+    selectedText: Color,
+    unselectedText: Color,
+    songsLabel: String = LibraryFilter.SONGS.label,
+    uppercase: Boolean = false
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        LibraryFilter.entries.forEach { f ->
+            val selected = selectedFilter == f
+            val rawLabel = if (f == LibraryFilter.SONGS) songsLabel else f.label
+            Box(
+                modifier = Modifier
+                    .testTag("filter_${f.name.lowercase()}")
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (selected) selectedBg else unselectedBg)
+                    .clickable { onSelectFilter(f) }
+                    .padding(horizontal = if (uppercase) 16.dp else 14.dp, vertical = if (uppercase) 8.dp else 6.dp)
+            ) {
+                Text(
+                    text = if (uppercase) rawLabel.uppercase() else rawLabel,
+                    color = if (selected) selectedText else unselectedText,
+                    fontSize = if (uppercase) 11.sp else 12.sp,
+                    fontWeight = if (uppercase || selected) FontWeight.Bold else FontWeight.Normal
+                )
+            }
         }
     }
 }

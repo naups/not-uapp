@@ -2,12 +2,18 @@ package com.notuapp.audio.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -30,6 +36,15 @@ fun NotUappApp(
     onOpenNotificationListenerSettings: () -> Unit = {}
 ) {
     val state by controller.uiState.collectAsState()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(state.statusBanner) {
+        val message = state.statusBanner
+        if (!message.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(message = message, duration = SnackbarDuration.Short)
+            controller.clearStatusBanner()
+        }
+    }
 
     NotUappTheme(themeId = state.activeTheme) {
         Scaffold(
@@ -38,6 +53,7 @@ fun NotUappApp(
                 .semantics { testTagsAsResourceId = true },
             containerColor = Color.Transparent,
             contentWindowInsets = WindowInsets(0),
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             bottomBar = {
                 NotUappBottomBar(
                     activeTab = state.activeTab,
@@ -50,6 +66,7 @@ fun NotUappApp(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(bottom = innerPadding.calculateBottomPadding())
+                    .consumeWindowInsets(innerPadding)
             ) {
                 when (state.activeTab) {
                     AppTab.PLAYER -> PlayerScreen(
@@ -77,6 +94,7 @@ fun NotUappApp(
                         onPlayLocalTrack = controller::playLocalTrack,
                         onPlayYouTubeItem = controller::playYouTubeItem,
                         onPlayPlaylistAll = controller::playScannedPlaylistAll,
+                        onClearScannedPlaylist = controller::clearScannedPlaylist,
                         onToggleFavorite = controller::toggleFavorite,
                         onTogglePlayPause = controller::togglePlayPause,
                         onSkipNext = controller::skipNext,

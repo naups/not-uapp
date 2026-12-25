@@ -5,6 +5,7 @@ add_library(
     notuapp_usb
     SHARED
     usb_audio_engine.cpp
+    usb_audio_jni.cpp
     decoders.c
 )
 

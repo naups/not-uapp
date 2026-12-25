@@ -3,6 +3,7 @@ package com.notuapp.audio
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbInterface
@@ -17,38 +18,56 @@ class UsbAudioSession(private val context: Context) {
         const val ACTION_USB_PERMISSION = "com.notuapp.audio.USB_PERMISSION"
         const val RUYI_VID = 3034
         const val RUYI_PID = 19426
+
+        fun isSupportedUsbAudioDevice(dev: UsbDevice): Boolean {
+            if (dev.vendorId == RUYI_VID && dev.productId == RUYI_PID) return true
+            for (i in 0 until dev.interfaceCount) {
+                val iface = dev.getInterface(i)
+                if (iface.interfaceClass != UsbConstants.USB_CLASS_AUDIO || iface.interfaceSubclass != 2) continue
+                for (e in 0 until iface.endpointCount) {
+                    val ep = iface.getEndpoint(e)
+                    if (ep.type == UsbConstants.USB_ENDPOINT_XFER_ISOC && ep.direction == UsbConstants.USB_DIR_OUT) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
     }
 
     private val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
+    @Volatile
     private var device: UsbDevice? = null
+    @Volatile
     private var conn: UsbDeviceConnection? = null
     private var controlIface: UsbInterface? = null
     private var playbackIface: UsbInterface? = null
     private var lastAppliedVolPercent: Int = -1
+    @Volatile
     var topology: Uac2Topology? = null
         private set
+    @Volatile
     var currentSampleRate: Int = 0
         private set
+    @Volatile
     var currentAlt: AltFormatInfo? = null
         private set
+    @Volatile
     var currentVolumePercent: Int = 30
         private set
+    @Volatile
     var currentVolumeDb: Double? = -46.1
         private set
+
     val isExclusiveClaimed: Boolean
-        get() = conn != null
+        @Synchronized get() = conn != null
     val connectedDeviceName: String?
-        get() = device?.productName ?: findRuyiDevice()?.productName
+        @Synchronized get() = device?.productName ?: findRuyiDevice()?.productName
 
     fun findRuyiDevice(): UsbDevice? {
         return usbManager.deviceList.values.firstOrNull {
             it.vendorId == RUYI_VID && it.productId == RUYI_PID
-        } ?: usbManager.deviceList.values.firstOrNull { dev ->
-            (0 until dev.interfaceCount).any {
-                val iface = dev.getInterface(it)
-                iface.interfaceClass == 1 && iface.interfaceSubclass == 2
-            }
-        }
+        } ?: usbManager.deviceList.values.firstOrNull { isSupportedUsbAudioDevice(it) }
     }
 
     fun hasPermission(dev: UsbDevice): Boolean = usbManager.hasPermission(dev)
@@ -57,6 +76,22 @@ class UsbAudioSession(private val context: Context) {
         val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
         val pi = PendingIntent.getBroadcast(context, 0, Intent(ACTION_USB_PERMISSION).setPackage(context.packageName), flags)
         usbManager.requestPermission(dev, pi)
+    }
+
+    @Synchronized
+    fun <T> withClaimedSession(block: (fd: Int, top: Uac2Topology) -> T): T? {
+        val c = conn ?: return null
+        val top = topology ?: return null
+        val fd = c.fileDescriptor
+        if (fd < 0) return null
+        return block(fd, top)
+    }
+
+    @Synchronized
+    fun matchesActiveDevice(detached: UsbDevice): Boolean {
+        val active = device ?: return false
+        return active.deviceName == detached.deviceName ||
+            (active.vendorId == detached.vendorId && active.productId == detached.productId && active.deviceId == detached.deviceId)
     }
 
     @Synchronized
@@ -78,6 +113,20 @@ class UsbAudioSession(private val context: Context) {
         val ctlIf = ifaces.firstOrNull { it.id == parsed.controlIfaceId && it.alternateSetting == 0 }
         val pbIf = ifaces.firstOrNull { it.id == parsed.playbackIfaceId && it.alternateSetting == 0 }
 
+        fun releaseAndRebindOnFailure(claimedCtl: UsbInterface?, claimedPb: UsbInterface?) {
+            val fd = c.fileDescriptor
+            claimedPb?.let {
+                runCatching { c.releaseInterface(it) }
+                if (NativeUsbEngine.isNativeLoaded) NativeUsbEngine.nativeConnectKernelDriver(fd, it.id)
+            }
+            val ctlId = claimedCtl?.id ?: parsed.controlIfaceId
+            claimedCtl?.let { runCatching { c.releaseInterface(it) } }
+            if (ctlId >= 0 && NativeUsbEngine.isNativeLoaded) {
+                NativeUsbEngine.nativeConnectKernelDriver(fd, ctlId)
+            }
+            c.close()
+        }
+
         if (ctlIf == null || pbIf == null) {
             Log.e(TAG, "Missing ctlIf(${parsed.controlIfaceId}) or pbIf(${parsed.playbackIfaceId})")
             c.close()
@@ -88,7 +137,7 @@ class UsbAudioSession(private val context: Context) {
         val okPb = c.claimInterface(pbIf, true)
         Log.i(TAG, "Claimed iface0=$okCtl iface${pbIf.id}=$okPb")
         if (!okCtl || !okPb) {
-            c.close()
+            releaseAndRebindOnFailure(if (okCtl) ctlIf else null, if (okPb) pbIf else null)
             return null
         }
 
@@ -100,7 +149,6 @@ class UsbAudioSession(private val context: Context) {
         lastAppliedVolPercent = -1
         SamsungDspController.exclusiveActive = true
 
-        // Apply safe initial hardware volume cap if Feature Unit supports volume
         if (parsed.featureUnitVolWritable) {
             setVolumePercent(initialVolumeCap.coerceIn(5, 100), force = true)
         }
@@ -113,6 +161,7 @@ class UsbAudioSession(private val context: Context) {
         val dev = device ?: return null
         val top = topology ?: return null
         val pbBase = playbackIface ?: return null
+        if (top.playbackClockSourceId <= 0) return null
 
         val chosen = top.altFormats.firstOrNull { it.bitResolution == desiredBits }
             ?: top.altFormats.minByOrNull { kotlin.math.abs(it.bitResolution - desiredBits) }
@@ -121,7 +170,6 @@ class UsbAudioSession(private val context: Context) {
         val pbZero = findAltInterface(dev, chosen.ifaceId, 0) ?: pbBase
         val pbTarget = findAltInterface(dev, chosen.ifaceId, chosen.altSetting) ?: return null
 
-        // Mandatory UAC2 transition sequence: alt0 -> SET_CUR -> GET_CUR verify -> alt0 -> altN (Java API!)
         c.setInterface(pbZero)
 
         val rateBytes = byteArrayOf(
@@ -131,8 +179,8 @@ class UsbAudioSession(private val context: Context) {
             ((targetRate shr 24) and 0xFF).toByte()
         )
         val setRet = c.controlTransfer(
-            0x21, 0x01, // SET_CUR
-            0x0100, // CS_SAM_FREQ_CONTROL
+            0x21, 0x01,
+            0x0100,
             (top.playbackClockSourceId shl 8) or top.controlIfaceId,
             rateBytes, 4, 1000
         )
@@ -140,7 +188,7 @@ class UsbAudioSession(private val context: Context) {
         val validBuf = ByteArray(1)
         val validRet = c.controlTransfer(
             0xA1, 0x01,
-            0x0200, // CS_CLOCK_VALID_CONTROL
+            0x0200,
             (top.playbackClockSourceId shl 8) or top.controlIfaceId,
             validBuf, 1, 1000
         )
@@ -162,9 +210,13 @@ class UsbAudioSession(private val context: Context) {
         Log.i(TAG, "Clock SET_CUR($targetRate)=$setRet GET_CUR=$actualRate (ret=$getRet) valid=${validBuf[0].toInt() and 0xFF} (ret=$validRet)")
 
         c.setInterface(pbZero)
+        if (actualRate != targetRate) {
+            return null
+        }
         val altOk = c.setInterface(pbTarget)
         Log.i(TAG, "Java setInterface(iface=${chosen.ifaceId}, alt=${chosen.altSetting}) -> $altOk")
-        if (!altOk || actualRate != targetRate) {
+        if (!altOk) {
+            c.setInterface(pbZero)
             return null
         }
         currentSampleRate = actualRate
@@ -172,11 +224,34 @@ class UsbAudioSession(private val context: Context) {
         return chosen
     }
 
+    private fun writeFeatureUnitVolumeAndMute(
+        c: UsbDeviceConnection,
+        top: Uac2Topology,
+        targetRaw: Int,
+        muted: Boolean
+    ): Boolean {
+        val bytes = byteArrayOf((targetRaw and 0xFF).toByte(), ((targetRaw shr 8) and 0xFF).toByte())
+        val index = (top.playbackFeatureUnitId shl 8) or top.controlIfaceId
+        val ch1 = c.controlTransfer(0x21, 0x01, 0x0201, index, bytes, 2, 500)
+        val ch2 = c.controlTransfer(0x21, 0x01, 0x0202, index, bytes, 2, 500)
+        val ch0 = c.controlTransfer(0x21, 0x01, 0x0200, index, bytes, 2, 500)
+        if (top.featureUnitMuteWritable) {
+            val muteBytes = byteArrayOf(if (muted) 1 else 0)
+            c.controlTransfer(0x21, 0x01, 0x0101, index, muteBytes, 1, 500)
+            c.controlTransfer(0x21, 0x01, 0x0102, index, muteBytes, 1, 500)
+            c.controlTransfer(0x21, 0x01, 0x0100, index, muteBytes, 1, 500)
+        }
+        Log.i(TAG, "HW FU vol=$targetRaw (${targetRaw / 256.0} dB) muted=$muted ret=[ch0=$ch0,ch1=$ch1,ch2=$ch2]")
+        return ch0 >= 0 || ch1 >= 0 || ch2 >= 0
+    }
+
     @Synchronized
     fun setVolumePercent(percent: Int, force: Boolean = false): Double? {
         val clamped = percent.coerceIn(0, 100)
-        currentVolumePercent = clamped
-        val c = conn ?: return null
+        val c = conn ?: run {
+            currentVolumePercent = clamped
+            return null
+        }
         val top = topology ?: return null
         if (!top.featureUnitVolWritable || top.playbackFeatureUnitId <= 0) return null
         if (!force && clamped == lastAppliedVolPercent && currentVolumeDb != null) {
@@ -190,37 +265,19 @@ class UsbAudioSession(private val context: Context) {
         targetRaw = ((targetRaw - minRaw) / resRaw) * resRaw + minRaw
         targetRaw = targetRaw.coerceIn(minRaw, maxRaw)
 
-        val bytes = byteArrayOf((targetRaw and 0xFF).toByte(), ((targetRaw shr 8) and 0xFF).toByte())
-        // Write to channel 1 & 2 (and master 0 if supported) cleanly
-        val ch1 = c.controlTransfer(0x21, 0x01, 0x0201, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, bytes, 2, 500)
-        val ch2 = c.controlTransfer(0x21, 0x01, 0x0202, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, bytes, 2, 500)
-        val ch0 = c.controlTransfer(0x21, 0x01, 0x0200, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, bytes, 2, 500)
-        if (top.featureUnitMuteWritable) {
-            val muteBytes = byteArrayOf(if (clamped == 0) 1 else 0)
-            c.controlTransfer(0x21, 0x01, 0x0101, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, muteBytes, 1, 500)
-            c.controlTransfer(0x21, 0x01, 0x0102, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, muteBytes, 1, 500)
-            c.controlTransfer(0x21, 0x01, 0x0100, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, muteBytes, 1, 500)
+        if (!writeFeatureUnitVolumeAndMute(c, top, targetRaw, muted = clamped == 0)) {
+            return currentVolumeDb
         }
+        currentVolumePercent = clamped
         lastAppliedVolPercent = clamped
-        Log.i(TAG, "HW Volume $clamped% -> raw=$targetRaw (${targetRaw / 256.0} dB) ret=[ch0=$ch0,ch1=$ch1,ch2=$ch2]")
         currentVolumeDb = targetRaw / 256.0
         return currentVolumeDb
     }
 
     private fun restoreHardwareVolumeForAlsa(c: UsbDeviceConnection, top: Uac2Topology) {
         if (!top.featureUnitVolWritable || top.playbackFeatureUnitId <= 0) return
-        val maxRaw = top.volumeMaxRaw
-        val bytes = byteArrayOf((maxRaw and 0xFF).toByte(), ((maxRaw shr 8) and 0xFF).toByte())
-        val ch1 = c.controlTransfer(0x21, 0x01, 0x0201, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, bytes, 2, 500)
-        val ch2 = c.controlTransfer(0x21, 0x01, 0x0202, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, bytes, 2, 500)
-        val ch0 = c.controlTransfer(0x21, 0x01, 0x0200, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, bytes, 2, 500)
-        if (top.featureUnitMuteWritable) {
-            val unmuteBytes = byteArrayOf(0)
-            c.controlTransfer(0x21, 0x01, 0x0101, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, unmuteBytes, 1, 500)
-            c.controlTransfer(0x21, 0x01, 0x0102, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, unmuteBytes, 1, 500)
-            c.controlTransfer(0x21, 0x01, 0x0100, (top.playbackFeatureUnitId shl 8) or top.controlIfaceId, unmuteBytes, 1, 500)
-        }
-        Log.i(TAG, "HW Volume restored 100% (${maxRaw / 256.0} dB, unmuted) for Android ALSA ret=[ch0=$ch0,ch1=$ch1,ch2=$ch2]")
+        val ok = writeFeatureUnitVolumeAndMute(c, top, top.volumeMaxRaw, muted = false)
+        Log.i(TAG, "HW Volume restore 100% (${top.volumeMaxRaw / 256.0} dB, unmuted) ok=$ok")
     }
 
     @Synchronized
@@ -228,15 +285,17 @@ class UsbAudioSession(private val context: Context) {
         val dev = device ?: findRuyiDevice()
         val top = topology
         val connected = dev != null || conn != null
-        val speedLabel = when (top?.busSpeed) {
+        val speedLabel = if (!connected) {
+            "--"
+        } else when (top?.busSpeed) {
             5 -> "5G SuperSpeed"
             3 -> "480M High-Speed"
             2 -> "12M Full-Speed"
-            else -> if (connected) "USB 2.0" else "--"
+            else -> "USB 2.0"
         }
         return DacHardwareInfo(
             connected = connected,
-            deviceName = dev?.productName?.takeIf { it.isNotBlank() } ?: if (connected) "Kinera Celest Ruyi" else "No USB DAC",
+            deviceName = dev?.productName?.takeIf { it.isNotBlank() } ?: if (connected) "USB Audio DAC" else "No USB DAC",
             vid = dev?.vendorId ?: 0,
             pid = dev?.productId ?: 0,
             busSpeedLabel = speedLabel,
@@ -253,6 +312,7 @@ class UsbAudioSession(private val context: Context) {
         )
     }
 
+    @Synchronized
     fun getFd(): Int = conn?.fileDescriptor ?: -1
 
     @Synchronized
@@ -267,8 +327,6 @@ class UsbAudioSession(private val context: Context) {
         val rebindMsg = StringBuilder()
 
         if (c != null) {
-            // Audit Fix A2: Restore DAC hardware volume to 100% (0.0 dB, unmuted) BEFORE releasing
-            // control interface so Android ALSA / external apps do not inherit muted or low HW gain.
             if (tryRebind && top != null) {
                 runCatching { restoreHardwareVolumeForAlsa(c, top) }
             }
@@ -298,6 +356,7 @@ class UsbAudioSession(private val context: Context) {
         device = null
         controlIface = null
         playbackIface = null
+        topology = null
         lastAppliedVolPercent = -1
         currentSampleRate = 0
         currentAlt = null
@@ -314,4 +373,11 @@ class UsbAudioSession(private val context: Context) {
         }
         return null
     }
+}
+
+fun Intent.usbDeviceExtra(): UsbDevice? = if (Build.VERSION.SDK_INT >= 33) {
+    getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+} else {
+    @Suppress("DEPRECATION")
+    getParcelableExtra(UsbManager.EXTRA_DEVICE)
 }

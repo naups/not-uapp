@@ -79,6 +79,7 @@ object SamsungDspController {
         return insertWithRetry(ctx, SA_URI, saValues, null, null, null)
     }
 
+    @Synchronized
     private fun insertWithRetry(
         ctx: Context,
         uri: Uri,
@@ -98,6 +99,12 @@ object SamsungDspController {
                 } else {
                     Log.w(TAG, "insert $uri returned null (attempt $attempt)")
                 }
+            } catch (e: IllegalArgumentException) {
+                Log.w(TAG, "insert $uri unsupported: ${e.message}")
+                return false
+            } catch (e: SecurityException) {
+                Log.w(TAG, "insert $uri denied: ${e.message}")
+                return false
             } catch (e: Exception) {
                 if (attempt == 0) {
                     Log.d(TAG, "insert $uri cold-start retry (attempt 0): ${e.message}")
@@ -106,7 +113,12 @@ object SamsungDspController {
                 }
             }
             if (attempt < RETRY_DELAYS_MS.size) {
-                Thread.sleep(RETRY_DELAYS_MS[attempt])
+                try {
+                    Thread.sleep(RETRY_DELAYS_MS[attempt])
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
             }
         }
         return false

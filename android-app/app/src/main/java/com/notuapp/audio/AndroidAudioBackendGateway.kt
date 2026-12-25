@@ -10,8 +10,11 @@ import com.notuapp.audio.ui.DspProfileMode
 import com.notuapp.audio.ui.HardwareStatusSnapshot
 import com.notuapp.audio.ui.PlaybackStartResult
 import com.notuapp.audio.ui.SignalPathTelemetry
+import com.notuapp.audio.ui.TelemetryPollResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 class AndroidAudioBackendGateway(
     private val context: Context,
@@ -48,6 +51,11 @@ class AndroidAudioBackendGateway(
         return top
     }
 
+    private fun releaseAfterStartFailure() {
+        runCatching { session.close(tryRebind = true) }
+        onForegroundStopped()
+    }
+
     override suspend fun refreshHardwareStatus(): HardwareStatusSnapshot {
         val hw = session.getHardwareInfo()
         val ext = ExternalAudioMonitor.snapshot(context, isNotUappClaimed = hw.isExclusiveClaimed)
@@ -61,7 +69,7 @@ class AndroidAudioBackendGateway(
         val resolvedName = when {
             hw.connected && hw.deviceName != "No USB DAC" -> hw.deviceName
             !ext.usbAlsaDeviceName.isNullOrBlank() -> ext.usbAlsaDeviceName
-            connected -> "Kinera Celest Ruyi"
+            connected -> "USB Audio DAC"
             else -> "No USB DAC"
         }
         val mergedHw = hw.copy(
@@ -94,6 +102,38 @@ class AndroidAudioBackendGateway(
         return playLocalUri(uri, displayName, startupVolumeCap, displayName.substringBeforeLast('.'), "Local File", 0L)
     }
 
+    private fun playWithPfd(
+        label: String,
+        title: String,
+        artist: String,
+        displayName: String,
+        isWav: Boolean,
+        startupVolumeCap: Int,
+        knownDurationMs: Long,
+        openPfd: () -> ParcelFileDescriptor?
+    ): PlaybackStartResult {
+        streamDecoder.stop()
+        var openedSession = false
+        return try {
+            val pfd = openPfd() ?: return PlaybackStartResult(false, errorMessage = "Failed to open $label")
+            pfd.use {
+                val top = ensureOpenWithPermission(startupVolumeCap)
+                    ?: return PlaybackStartResult(false, errorMessage = "USB DAC not connected or permission required")
+                openedSession = true
+                val res = startPfdPlayback(title, artist, displayName, isWav, it, top, knownDurationMs)
+                if (!res.success) releaseAfterStartFailure()
+                res
+            }
+        } catch (e: CancellationException) {
+            if (openedSession) releaseAfterStartFailure()
+            throw e
+        } catch (e: Exception) {
+            if (openedSession) releaseAfterStartFailure()
+            Log.e(TAG, "LOCAL_PLAY_FAIL $label: ${e.message}")
+            PlaybackStartResult(false, errorMessage = e.message ?: "Failed to open $label")
+        }
+    }
+
     private fun playLocalUri(
         uri: Uri,
         displayName: String,
@@ -101,29 +141,33 @@ class AndroidAudioBackendGateway(
         title: String,
         artist: String,
         knownDurationMs: Long
-    ): PlaybackStartResult {
-        streamDecoder.stop()
-        val top = ensureOpenWithPermission(startupVolumeCap)
-            ?: return PlaybackStartResult(false, errorMessage = "USB DAC not connected or permission required")
-        val isWav = displayName.endsWith(".wav", ignoreCase = true)
-        return context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-            startPfdPlayback(title, artist, displayName, isWav, pfd, top, knownDurationMs)
-        } ?: PlaybackStartResult(false, errorMessage = "Failed to open $displayName")
-    }
+    ): PlaybackStartResult = playWithPfd(
+        label = displayName,
+        title = title,
+        artist = artist,
+        displayName = displayName,
+        isWav = displayName.endsWith(".wav", ignoreCase = true),
+        startupVolumeCap = startupVolumeCap,
+        knownDurationMs = knownDurationMs,
+        openPfd = { context.contentResolver.openFileDescriptor(uri, "r") }
+    )
 
     override suspend fun playLocalPath(path: String, startupVolumeCap: Int): PlaybackStartResult {
-        streamDecoder.stop()
-        val top = ensureOpenWithPermission(startupVolumeCap)
-            ?: return PlaybackStartResult(false, errorMessage = "USB DAC not connected or permission required")
         val f = File(path)
         if (!f.exists()) {
             Log.e(TAG, "LOCAL_PLAY_FAIL missing file $path")
             return PlaybackStartResult(false, errorMessage = "Missing file: $path")
         }
-        val isWav = f.name.endsWith(".wav", ignoreCase = true)
-        return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-            startPfdPlayback(f.nameWithoutExtension, "Local Storage", f.name, isWav, pfd, top, 0L)
-        }
+        return playWithPfd(
+            label = path,
+            title = f.nameWithoutExtension,
+            artist = "Local Storage",
+            displayName = f.name,
+            isWav = f.name.endsWith(".wav", ignoreCase = true),
+            startupVolumeCap = startupVolumeCap,
+            knownDurationMs = 0L,
+            openPfd = { ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY) }
+        )
     }
 
     private fun startPfdPlayback(
@@ -148,16 +192,15 @@ class AndroidAudioBackendGateway(
             Log.e(TAG, "LOCAL_PLAY_FAIL $displayName rate=$rate ch=$ch bits=$bits")
             return PlaybackStartResult(false, errorMessage = "Unsupported file $displayName (${rate}Hz/${ch}ch/${bits}b)")
         }
-        val alt = session.configureFormat(rate, bits)
-            ?: return PlaybackStartResult(false, errorMessage = "Unsupported DAC config for $rate Hz / $bits-bit")
 
-        val started = NativeUsbEngine.nativeStartFilePlayback(
-            fd, isWav, session.getFd(), alt.endpointAddress, rate, bits,
-            alt.subslotSize, alt.maxPacketSize, top.packetsPerSecond
-        )
-        if (!started) {
-            return PlaybackStartResult(false, errorMessage = "Native playback failed to start")
-        }
+        val startOutcome = session.withClaimedSession { usbFd, _ ->
+            val alt = session.configureFormat(rate, bits) ?: return@withClaimedSession null
+            val ok = NativeUsbEngine.nativeStartFilePlayback(
+                fd, isWav, usbFd, alt.endpointAddress, rate, bits,
+                alt.subslotSize, alt.maxPacketSize, alt.packetsPerSecond
+            )
+            if (ok) alt else null
+        } ?: return PlaybackStartResult(false, errorMessage = "Unsupported DAC config or playback failed for $rate Hz / $bits-bit")
 
         val prog = NativeUsbEngine.nativeGetPlaybackProgress()
         val durMs = if (prog.size >= 2 && prog[1] > 0L) prog[1] else knownDurationMs
@@ -167,7 +210,7 @@ class AndroidAudioBackendGateway(
         onForegroundStarted("$title ($rate Hz / $bits-bit)", session.currentVolumePercent)
         Log.i(
             TAG,
-            "LOCAL_PLAY_START name=$displayName rate=$rate bits=$bits iface=${alt.ifaceId} alt=${alt.altSetting} usbBits=${alt.bitResolution} subslot=${alt.subslotSize}"
+            "LOCAL_PLAY_START name=$displayName rate=$rate bits=$bits iface=${startOutcome.ifaceId} alt=${startOutcome.altSetting} usbBits=${startOutcome.bitResolution} subslot=${startOutcome.subslotSize}"
         )
 
         return PlaybackStartResult(
@@ -178,14 +221,16 @@ class AndroidAudioBackendGateway(
             sampleRateHz = rate,
             bitDepth = bits,
             durationMs = durMs,
-            dacName = session.connectedDeviceName ?: "Kinera Celest Ruyi",
+            dacName = session.connectedDeviceName ?: "USB Audio DAC",
             bitPerfect = bitPerfectCapable,
+            appliedVolumePercent = session.currentVolumePercent,
+            appliedVolumeDb = session.currentVolumeDb,
             dacHardwareInfo = session.getHardwareInfo(),
             telemetry = SignalPathTelemetry(
                 running = true,
-                ifaceId = alt.ifaceId,
-                altSetting = alt.altSetting,
-                subslotBytes = alt.subslotSize,
+                ifaceId = startOutcome.ifaceId,
+                altSetting = startOutcome.altSetting,
+                subslotBytes = startOutcome.subslotSize,
                 clockSourceId = top.playbackClockSourceId,
                 featureUnitId = top.playbackFeatureUnitId,
                 codecLabel = if (isWav) "WAV PCM" else "FLAC Lossless",
@@ -203,23 +248,32 @@ class AndroidAudioBackendGateway(
         preferOpus48k: Boolean,
         startupVolumeCap: Int,
         onProgress: (Long, Long) -> Unit,
-        onCompleted: () -> Unit
+        onCompleted: () -> Unit,
+        onRuntimeError: (String) -> Unit
     ): PlaybackStartResult {
         streamDecoder.stop()
+        val resolved = try {
+            YouTubeResolver.resolve(input, preferOpus48k)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "YT_RESOLVE_ERROR: ${e.message}")
+            return PlaybackStartResult(false, errorMessage = e.message ?: "YouTube resolve failed")
+        }
+        onLog("Resolved itag=${resolved.itag} (${resolved.codec}, ${resolved.bitrateKbps}kbps): ${resolved.title}")
+
         val top = ensureOpenWithPermission(startupVolumeCap)
             ?: return PlaybackStartResult(false, errorMessage = "USB DAC not connected or permission required")
 
-        val resolved = YouTubeResolver.resolve(input, preferOpus48k)
-        onLog("Resolved itag=${resolved.itag} (${resolved.codec}, ${resolved.bitrateKbps}kbps): ${resolved.title}")
-
         val deferred = CompletableDeferred<PlaybackStartResult>()
+        val startupCancelled = AtomicBoolean(false)
         streamDecoder.start(
             streamUrl = resolved.streamUrl,
             session = session,
             onStarted = { rate, bits, alt, durMs ->
                 val finalDur = if (durMs > 0L) durMs else resolved.durationMs
-                onForegroundStarted("${resolved.title} (itag=${resolved.itag} ${rate}Hz/${bits}b)", session.currentVolumePercent)
-                if (!deferred.isCompleted) {
+                if (!startupCancelled.get() && !deferred.isCompleted) {
+                    onForegroundStarted("${resolved.title} (itag=${resolved.itag} ${rate}Hz/${bits}b)", session.currentVolumePercent)
                     deferred.complete(
                         PlaybackStartResult(
                             success = true,
@@ -229,8 +283,10 @@ class AndroidAudioBackendGateway(
                             sampleRateHz = rate,
                             bitDepth = bits,
                             durationMs = finalDur,
-                            dacName = session.connectedDeviceName ?: "Kinera Celest Ruyi",
+                            dacName = session.connectedDeviceName ?: "USB Audio DAC",
                             bitPerfect = top.featureUnitVolWritable || session.currentVolumePercent == 100,
+                            appliedVolumePercent = session.currentVolumePercent,
+                            appliedVolumeDb = session.currentVolumeDb,
                             dacHardwareInfo = session.getHardwareInfo(),
                             telemetry = SignalPathTelemetry(
                                 running = true,
@@ -248,15 +304,32 @@ class AndroidAudioBackendGateway(
             },
             onProgress = onProgress,
             onCompleted = onCompleted,
+            onCancelled = {
+                if (!deferred.isCompleted) {
+                    deferred.complete(PlaybackStartResult(false, errorMessage = "Playback cancelled"))
+                }
+            },
             onLog = onLog,
             onError = { err ->
+                if (startupCancelled.get()) return@start
                 Log.e(TAG, "YT_PLAY_ERROR: $err")
                 if (!deferred.isCompleted) {
+                    releaseAfterStartFailure()
                     deferred.complete(PlaybackStartResult(false, errorMessage = err))
+                } else {
+                    onRuntimeError(err)
                 }
             }
         )
-        return deferred.await()
+        return try {
+            deferred.await()
+        } catch (e: CancellationException) {
+            startupCancelled.set(true)
+            deferred.cancel(e)
+            streamDecoder.stop()
+            releaseAfterStartFailure()
+            throw e
+        }
     }
 
     override suspend fun setPaused(paused: Boolean) {
@@ -264,8 +337,9 @@ class AndroidAudioBackendGateway(
     }
 
     override suspend fun seekToMs(positionMs: Long) {
-        streamDecoder.seekToMs(positionMs)
-        if (NativeUsbEngine.isNativeLoaded) {
+        if (streamDecoder.isActive) {
+            streamDecoder.seekToMs(positionMs)
+        } else if (NativeUsbEngine.isNativeLoaded) {
             NativeUsbEngine.nativeSeekMs(positionMs)
         }
     }
@@ -281,11 +355,11 @@ class AndroidAudioBackendGateway(
         }
     }
 
-    override suspend fun stopAndRebind(): String {
+    override suspend fun stopAndRebind(tryRebind: Boolean): String {
         streamDecoder.stop()
-        val rebind = session.close(tryRebind = true)
+        val rebind = session.close(tryRebind = tryRebind)
         onForegroundStopped()
-        Log.i(TAG, "STOP_REBIND=$rebind")
+        Log.i(TAG, "STOP_REBIND=$rebind (tryRebind=$tryRebind)")
         return rebind.ifBlank { "released" }
     }
 
@@ -318,7 +392,7 @@ class AndroidAudioBackendGateway(
                 val alt = session.configureFormat(44100, 16) ?: return "G4_RESULT=FAIL configureFormat(44100,16)"
                 val res = NativeUsbEngine.nativeRunSineProbe(
                     session.getFd(), alt.endpointAddress, 44100, alt.subslotSize,
-                    alt.maxPacketSize, top.packetsPerSecond, 3000
+                    alt.maxPacketSize, alt.packetsPerSecond, 3000
                 )
                 Log.i(TAG, "G4_OUTPUT: $res")
                 Log.i(TAG, "G4_RESULT=PASS")
@@ -343,7 +417,7 @@ class AndroidAudioBackendGateway(
                     }
                     val res = NativeUsbEngine.nativeRunSineProbe(
                         session.getFd(), alt.endpointAddress, rate, alt.subslotSize,
-                        alt.maxPacketSize, top.packetsPerSecond, 1500
+                        alt.maxPacketSize, alt.packetsPerSecond, 1500
                     )
                     Log.i(TAG, "G6 ($rate/${bits}b): $res")
                     sb.appendLine("rate=$rate bits=$bits -> $res")
@@ -357,15 +431,15 @@ class AndroidAudioBackendGateway(
         }
     }
 
-    override suspend fun pollTelemetry(current: SignalPathTelemetry): Pair<SignalPathTelemetry, Triple<Long, Long, Boolean>> {
+    override suspend fun pollTelemetry(current: SignalPathTelemetry): TelemetryPollResult {
         if (!NativeUsbEngine.isNativeLoaded) {
-            return current to Triple(0L, 0L, false)
+            return TelemetryPollResult(current, 0L, 0L, false)
         }
         val parsed = SignalPathTelemetry.parseNativeStats(NativeUsbEngine.nativeGetStats(), current)
         val prog = NativeUsbEngine.nativeGetPlaybackProgress()
         val posMs = if (prog.size >= 1) prog[0] else 0L
         val durMs = if (prog.size >= 2) prog[1] else 0L
         val paused = prog.size >= 3 && prog[2] == 1L
-        return parsed to Triple(posMs, durMs, paused)
+        return TelemetryPollResult(parsed, posMs, durMs, paused)
     }
 }

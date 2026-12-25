@@ -2,19 +2,15 @@ package com.notuapp.audio
 
 import android.Manifest
 import android.content.BroadcastReceiver
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.hardware.usb.UsbManager
-import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.IBinder
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -29,10 +25,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.notuapp.audio.ui.NotUappApp
 import com.notuapp.audio.ui.NotUappController
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -40,30 +34,11 @@ class MainActivity : ComponentActivity() {
         private const val TAG = "NotUappProbe"
     }
 
-    private lateinit var session: UsbAudioSession
+    private lateinit var runtime: NotUappRuntime.Instance
     private lateinit var controller: NotUappController
-    private val streamDecoder = MediaCodecStreamDecoder()
-
-    private var svc: BitPerfectPlaybackService? = null
-    private var svcBound = false
     private var currentImmersiveMode: Boolean = true
-
-    private val svcConn = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            svc = (service as BitPerfectPlaybackService.LocalBinder).getService()
-            svcBound = true
-            svc?.onVolumeKeyAdjust = { pct -> controller.setHardwareVolume(pct) }
-            svc?.onTogglePlayPause = { controller.togglePlayPause() }
-            svc?.onSkipNext = { controller.skipNext() }
-            svc?.onSkipPrevious = { controller.skipPrevious() }
-            svc?.onStopRequested = { controller.stopAndRebind() }
-            svc?.onAudioFocusLost = { permanent -> controller.onAudioFocusLost(permanent) }
-        }
-
-        override fun onServiceDisconnected(name: ComponentName?) {
-            svc = null
-            svcBound = false
-        }
+    private val permissionRequester: (android.hardware.usb.UsbDevice) -> Unit = { dev ->
+        runOnUiThread { runtime.session.requestPermission(dev) }
     }
 
     private val usbPermReceiver = object : BroadcastReceiver() {
@@ -73,18 +48,6 @@ class MainActivity : ComponentActivity() {
                 Log.i(TAG, "USB_PERMISSION_RESULT=$granted")
                 controller.appendLog("USB_PERMISSION_RESULT=$granted")
                 if (granted) controller.refreshHardwareStatus()
-            }
-        }
-    }
-
-    private val becomingNoisyReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                val st = controller.uiState.value
-                if (st.isPlaying) {
-                    Log.i(TAG, "ACTION_AUDIO_BECOMING_NOISY -> pausing/releasing safely")
-                    controller.onAudioFocusLost(permanent = false)
-                }
             }
         }
     }
@@ -99,6 +62,8 @@ class MainActivity : ComponentActivity() {
         controller.setMediaPermissionState(granted)
     }
 
+    private val notifPermLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -107,48 +72,28 @@ class MainActivity : ComponentActivity() {
         )
         applySystemBarsMode(immersive = true)
 
-        session = UsbAudioSession(this)
-        val prefs = AppPreferencesRepository(this)
-        val gateway = AndroidAudioBackendGateway(
-            context = applicationContext,
-            session = session,
-            streamDecoder = streamDecoder,
-            onRequestUsbPermission = { dev -> runOnUiThread { session.requestPermission(dev) } },
-            onForegroundStarted = { statusLine, initialPct ->
-                runOnUiThread {
-                    startForegroundService(Intent(this, BitPerfectPlaybackService::class.java))
-                    svc?.startForegroundPlayback(statusLine, initialPct)
-                }
-            },
-            onForegroundStopped = {
-                runOnUiThread { svc?.stopForegroundPlayback() }
-            },
-            onLog = { msg -> controller.appendLog(msg) }
-        )
-
-        controller = NotUappController(
-            preferences = prefs,
-            backend = gateway,
-            scope = lifecycleScope
-        )
+        runtime = NotUappRuntime.get(applicationContext)
+        controller = runtime.controller
+        runtime.permissionRequester = permissionRequester
 
         val mediaPermission = requiredAudioPermission()
         val hasPerm = ContextCompat.checkSelfPermission(this, mediaPermission) == PackageManager.PERMISSION_GRANTED
         controller.setMediaPermissionState(hasPerm)
         controller.refreshHardwareStatus()
 
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
         val permFilter = IntentFilter(UsbAudioSession.ACTION_USB_PERMISSION)
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(usbPermReceiver, permFilter, Context.RECEIVER_NOT_EXPORTED)
-            registerReceiver(becomingNoisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), Context.RECEIVER_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(usbPermReceiver, permFilter)
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            registerReceiver(becomingNoisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
         }
-
-        bindService(Intent(this, BitPerfectPlaybackService::class.java), svcConn, Context.BIND_AUTO_CREATE)
 
         lifecycleScope.launch {
             controller.uiState
@@ -158,18 +103,6 @@ class MainActivity : ComponentActivity() {
                     currentImmersiveMode = immersive
                     applySystemBarsMode(immersive)
                 }
-        }
-
-        lifecycleScope.launch {
-            while (isActive) {
-                delay(1000L)
-                controller.pollTelemetryOnce()
-                val st = controller.uiState.value
-                if (st.isPlaying || st.isPaused) {
-                    val rateInfo = if (st.sampleRateHz > 0) "${st.sampleRateHz}Hz/${st.bitDepth}b" else "USB"
-                    svc?.updatePlaybackState(st.isPlaying, st.positionMs, "${st.trackTitle} ($rateInfo)")
-                }
-            }
         }
 
         setContent {
@@ -190,7 +123,14 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        handleIntent(intent)
+        if (savedInstanceState == null) {
+            handleIntent(intent)
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        controller.setUiVisible(true)
     }
 
     override fun onResume() {
@@ -207,8 +147,11 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        controller.setUiVisible(false)
         super.onStop()
-        controller.onAppBackgrounded()
+        if (!isChangingConfigurations) {
+            controller.onAppBackgrounded()
+        }
     }
 
     private fun applySystemBarsMode(immersive: Boolean) {
@@ -245,19 +188,25 @@ class MainActivity : ComponentActivity() {
             val text = i.getStringExtra(Intent.EXTRA_TEXT)
             if (!text.isNullOrBlank()) {
                 controller.submitYouTubeInput(text)
+                setIntent(Intent())
                 return
             }
         }
-        i.getStringExtra("ytUrl")?.let {
-            controller.submitYouTubeInput(it)
-            return
-        }
-        i.getStringExtra("localPath")?.let {
-            controller.playLocalPath(it)
-            return
-        }
-        i.getStringExtra("probe")?.let {
-            controller.runDiagnosticProbe(it)
+        if (BuildConfig.DEBUG) {
+            i.getStringExtra("ytUrl")?.let {
+                controller.submitYouTubeInput(it)
+                setIntent(Intent())
+                return
+            }
+            i.getStringExtra("localPath")?.let {
+                controller.playLocalPath(it)
+                setIntent(Intent())
+                return
+            }
+            i.getStringExtra("probe")?.let {
+                controller.runDiagnosticProbe(it)
+                setIntent(Intent())
+            }
         }
     }
 
@@ -270,13 +219,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        streamDecoder.stop()
-        runCatching { unregisterReceiver(usbPermReceiver) }
-        runCatching { unregisterReceiver(becomingNoisyReceiver) }
-        if (svcBound) {
-            unbindService(svcConn)
-            svcBound = false
+        if (::runtime.isInitialized && runtime.permissionRequester === permissionRequester) {
+            runtime.permissionRequester = null
         }
+        runCatching { unregisterReceiver(usbPermReceiver) }
         super.onDestroy()
     }
 }

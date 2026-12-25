@@ -13,7 +13,8 @@ data class AltFormatInfo(
     val bFormatType: Int,
     val nrChannels: Int,
     val subslotSize: Int,
-    val bitResolution: Int
+    val bitResolution: Int,
+    val packetsPerSecond: Int = 8000
 )
 
 data class Uac2Topology(
@@ -82,6 +83,7 @@ object Uac2DescriptorParser {
             val altSetting: Int,
             var terminalLink: Int = -1,
             var formatType: Int = 0,
+            var bmFormats: Int = 0,
             var nrChannels: Int = 2,
             var subslotSize: Int = 0,
             var bitResolution: Int = 0,
@@ -122,7 +124,12 @@ object Uac2DescriptorParser {
                 USB_DT_ENDPOINT -> if (len >= 7 && curClass == 1 && curSubClass == 2 && curAlt > 0) {
                     val epAddr = raw[i + 2].toInt() and 0xFF
                     val epAttr = raw[i + 3].toInt() and 0xFF
-                    val maxPkt = (raw[i + 4].toInt() and 0xFF) or ((raw[i + 5].toInt() and 0xFF) shl 8)
+                    val rawMaxPkt = (raw[i + 4].toInt() and 0xFF) or ((raw[i + 5].toInt() and 0xFF) shl 8)
+                    val maxPkt = if (speedFromKernel >= 3) {
+                        (rawMaxPkt and 0x07FF) * (1 + ((rawMaxPkt shr 11) and 0x03))
+                    } else {
+                        rawMaxPkt and 0x07FF
+                    }
                     val interval = raw[i + 6].toInt() and 0xFF
                     altMap[Pair(curIface, curAlt)]?.let {
                         if ((epAddr and 0x80) == 0 && (epAttr and 0x03) == 1) {
@@ -132,7 +139,7 @@ object Uac2DescriptorParser {
                             it.interval = interval
                         }
                     }
-                    sb.appendLine("[$idx]   EP addr=0x${epAddr.toString(16)} attr=$epAttr maxPkt=$maxPkt interval=$interval | $hex")
+                    sb.appendLine("[$idx]   EP addr=0x${epAddr.toString(16)} attr=$epAttr maxPkt=$maxPkt (raw=$rawMaxPkt) interval=$interval | $hex")
                 }
                 USB_DT_CS_INTERFACE -> if (len >= 3) {
                     val subtype = raw[i + 2].toInt() and 0xFF
@@ -157,7 +164,7 @@ object Uac2DescriptorParser {
                                 val id = raw[i + 3].toInt() and 0xFF
                                 val nrIn = raw[i + 4].toInt() and 0xFF
                                 val pins = (0 until nrIn).mapNotNull { k ->
-                                    if (i + 5 + k < raw.size) raw[i + 5 + k].toInt() and 0xFF else null
+                                    if (5 + k < len) raw[i + 5 + k].toInt() and 0xFF else null
                                 }
                                 mixerSources[id] = pins
                                 sb.appendLine("[$idx]   AC_MIXER/SEL id=$id pins=$pins | $hex")
@@ -181,7 +188,7 @@ object Uac2DescriptorParser {
                                 val id = raw[i + 3].toInt() and 0xFF
                                 val nrPins = raw[i + 4].toInt() and 0xFF
                                 val pins = (0 until nrPins).mapNotNull { k ->
-                                    if (i + 5 + k < raw.size) raw[i + 5 + k].toInt() and 0xFF else null
+                                    if (5 + k < len) raw[i + 5 + k].toInt() and 0xFF else null
                                 }
                                 clockSelectors[id] = ClockSelector(id, pins)
                                 sb.appendLine("[$idx]   AC_CLOCK_SELECTOR id=$id pins=$pins | $hex")
@@ -193,8 +200,9 @@ object Uac2DescriptorParser {
                             if (subtype == AS_GENERAL && len >= 16) {
                                 alt.terminalLink = raw[i + 3].toInt() and 0xFF
                                 alt.formatType = raw[i + 5].toInt() and 0xFF
+                                alt.bmFormats = le32(raw, i + 6)
                                 alt.nrChannels = raw[i + 10].toInt() and 0xFF
-                                sb.appendLine("[$idx]   AS_GENERAL termLink=${alt.terminalLink} fmtType=${alt.formatType} ch=${alt.nrChannels} | $hex")
+                                sb.appendLine("[$idx]   AS_GENERAL termLink=${alt.terminalLink} fmtType=${alt.formatType} bmFormats=0x${alt.bmFormats.toString(16)} ch=${alt.nrChannels} | $hex")
                             } else if (subtype == AS_FORMAT_TYPE && len >= 6) {
                                 alt.formatType = raw[i + 3].toInt() and 0xFF
                                 alt.subslotSize = raw[i + 4].toInt() and 0xFF
@@ -211,8 +219,16 @@ object Uac2DescriptorParser {
             idx++
         }
 
-        val playbackAlts = altMap.values.filter { it.epAddr > 0 && it.formatType == 1 }
-        val playbackIfaceId = playbackAlts.firstOrNull()?.ifaceId ?: -1
+        val pcmCandidates = altMap.values.filter {
+            it.epAddr > 0 &&
+                it.formatType == 1 &&
+                (it.bmFormats and 0x01) != 0 &&
+                it.nrChannels == 2 &&
+                it.subslotSize in 2..4 &&
+                it.maxPkt > 0
+        }
+        val playbackIfaceId = pcmCandidates.firstOrNull()?.ifaceId ?: -1
+        val playbackAlts = pcmCandidates.filter { it.ifaceId == playbackIfaceId }
         val playbackEpAddr = playbackAlts.firstOrNull()?.epAddr ?: -1
         val termLink = playbackAlts.firstOrNull()?.terminalLink ?: -1
 
@@ -253,7 +269,7 @@ object Uac2DescriptorParser {
         val fu = featureUnits[featureUnitId]
         val chCtrl = if (fu != null) (fu.ch0Ctrl or fu.ch1Ctrl) else 0
         val muteWritable = (chCtrl and 0x03) == 0x03
-        val volWritable = ((chCtrl shr 2) and 0x03) == 0x03
+        var volWritable = ((chCtrl shr 2) and 0x03) == 0x03
 
         if (controlIfaceId < 0) controlIfaceId = 0
 
@@ -272,6 +288,7 @@ object Uac2DescriptorParser {
             )
             if (len >= 2) {
                 val nSub = (buf[0].toInt() and 0xFF) or ((buf[1].toInt() and 0xFF) shl 8)
+                val stdRates = intArrayOf(44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000)
                 var pos = 2
                 for (r in 0 until nSub) {
                     if (pos + 12 <= len) {
@@ -279,11 +296,21 @@ object Uac2DescriptorParser {
                         val rMax = le32(buf, pos + 4)
                         val rRes = le32(buf, pos + 8)
                         rates.add(rMin)
-                        if (rMax != rMin && rRes == 0) rates.add(rMax)
+                        if (rMax > rMin) {
+                            if (rRes > 0) {
+                                for (sr in stdRates) {
+                                    if (sr in rMin..rMax && (sr - rMin) % rRes == 0) rates.add(sr)
+                                }
+                            }
+                            rates.add(rMax)
+                        }
                         pos += 12
                     }
                 }
             }
+            val uniqueSorted = rates.distinct().sorted()
+            rates.clear()
+            rates.addAll(uniqueSorted)
             sb.appendLine("ClockSource GET_RANGE (id=$clockSourceId, len=$len): rates=$rates")
         }
 
@@ -303,34 +330,39 @@ object Uac2DescriptorParser {
             if (rLen >= 8) {
                 volMin = le16Signed(rBuf, 2)
                 volMax = le16Signed(rBuf, 4)
-                volRes = le16Signed(rBuf, 6)
+                volRes = (rBuf[6].toInt() and 0xFF) or ((rBuf[7].toInt() and 0xFF) shl 8)
             }
-            val cBuf = ByteArray(2)
-            val cLen = conn.controlTransfer(
-                0xA1, 0x01, // GET_CUR
-                (0x02 shl 8) or ch,
-                (featureUnitId shl 8) or controlIfaceId,
-                cBuf, cBuf.size, 1000
-            )
-            if (cLen >= 2) {
-                volCur = le16Signed(cBuf, 0)
+            if (rLen < 8 || volMin >= volMax) {
+                volWritable = false
+                sb.appendLine("FeatureUnit GET_RANGE Vol invalid (rLen=$rLen min=$volMin max=$volMax); disabling HW vol")
+            } else {
+                val cBuf = ByteArray(2)
+                val cLen = conn.controlTransfer(
+                    0xA1, 0x01, // GET_CUR
+                    (0x02 shl 8) or ch,
+                    (featureUnitId shl 8) or controlIfaceId,
+                    cBuf, cBuf.size, 1000
+                )
+                if (cLen >= 2) {
+                    volCur = le16Signed(cBuf, 0)
+                }
+                sb.appendLine("FeatureUnit GET_RANGE Vol (id=$featureUnitId ch=$ch rLen=$rLen): min=$volMin (${volMin / 256.0} dB) max=$volMax (${volMax / 256.0} dB) res=$volRes cur=$volCur (${volCur / 256.0} dB)")
             }
-            sb.appendLine("FeatureUnit GET_RANGE Vol (id=$featureUnitId ch=$ch rLen=$rLen): min=$volMin (${volMin / 256.0} dB) max=$volMax (${volMax / 256.0} dB) res=$volRes cur=$volCur (${volCur / 256.0} dB)")
         }
 
-        val interval = playbackAlts.firstOrNull()?.interval ?: 1
-        val packetsPerSec = if (speedFromKernel >= 3) {
-            8000 / (1 shl (interval - 1).coerceIn(0, 7))
-        } else {
-            1000 / (1 shl (interval - 1).coerceIn(0, 7))
+        fun packetsPerSecForInterval(interval: Int): Int {
+            val shift = (interval - 1).coerceIn(0, 7)
+            return if (speedFromKernel >= 3) 8000 / (1 shl shift) else 1000 / (1 shl shift)
         }
 
         val altList = playbackAlts.map {
             AltFormatInfo(
                 it.ifaceId, it.altSetting, it.epAddr, it.maxPkt, it.epAttr,
-                it.interval, it.formatType, it.nrChannels, it.subslotSize, it.bitResolution
+                it.interval, it.formatType, it.nrChannels, it.subslotSize, it.bitResolution,
+                packetsPerSecond = packetsPerSecForInterval(it.interval)
             )
         }
+        val packetsPerSec = altList.firstOrNull()?.packetsPerSecond ?: if (speedFromKernel >= 3) 8000 else 1000
 
         sb.appendLine("=== Summary ===")
         sb.appendLine("controlIface=$controlIfaceId playbackIface=$playbackIfaceId epOut=0x${playbackEpAddr.toString(16)}")

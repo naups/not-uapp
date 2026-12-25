@@ -48,5 +48,6 @@ object NativeUsbEngine {
 
     external fun nativeWritePcmBytes(data: ByteArray, offset: Int, length: Int): Int
     external fun nativeMarkPcmEof()
+    external fun nativeFlushPcmStream()
     external fun nativeGetStats(): String
 }
