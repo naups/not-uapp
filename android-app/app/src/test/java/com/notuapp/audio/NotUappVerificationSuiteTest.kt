@@ -158,7 +158,7 @@ class NotUappVerificationSuiteTest {
         composeRule.onNodeWithTag("sheet_signal_path").assertIsDisplayed()
         composeRule.onNodeWithTag("sheet_signal_status_pill").assertIsDisplayed()
         composeRule.onNodeWithTag("signal_flow_graph").assertIsDisplayed()
-        composeRule.onNodeWithText("EXACT MATCH").assertIsDisplayed()
+        composeRule.onNodeWithText("EXACT MATCH").performScrollTo().assertIsDisplayed()
         controller.toggleSignalPathSheet(false)
         composeRule.waitForIdle()
 
@@ -173,7 +173,7 @@ class NotUappVerificationSuiteTest {
 
         composeRule.onNodeWithTag("signal_path_pill").performScrollTo().performClick()
         composeRule.onNodeWithTag("sheet_signal_path").assertIsDisplayed()
-        composeRule.onNodeWithText("AWAITING STREAM").assertIsDisplayed()
+        composeRule.onNodeWithText("AWAITING STREAM").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("EXACT MATCH").assertDoesNotExist()
     }
 
@@ -398,11 +398,16 @@ class NotUappVerificationSuiteTest {
         assertFalse(persistedImmersive)
 
         composeRule.onNodeWithTag("panel_advanced_debug").assertDoesNotExist()
+        controller.clearStatusBanner()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("btn_toggle_advanced_debug").performScrollTo().performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("panel_advanced_debug").performScrollTo().assertIsDisplayed()
 
         composeRule.onNodeWithTag("probe_g1").performScrollTo().performClick()
         composeRule.onNodeWithTag("probe_g3").performScrollTo().performClick()
+        controller.clearStatusBanner()
+        composeRule.waitForIdle()
         assertEquals(listOf("g1", "g3"), fakeBackend.probesExecuted)
         composeRule.onNodeWithTag("debug_log_console").performScrollTo()
             .assertTextContains("G1_RESULT=PASS", substring = true)
