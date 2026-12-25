@@ -160,6 +160,7 @@ class NotUappVerificationSuiteTest {
         composeRule.onNodeWithTag("signal_flow_graph").assertIsDisplayed()
         composeRule.onNodeWithText("EXACT MATCH").performScrollTo().assertIsDisplayed()
         controller.toggleSignalPathSheet(false)
+        controller.clearStatusBanner()
         composeRule.waitForIdle()
 
         // Stop & Rebind clears stale SHA-256 EXACT MATCH proof
