@@ -1,4 +1,4 @@
-# not-uapp `v0.2-alpha`: Bit-Perfect USB DAC Player, Native 5-Band PEQ & Samsung Dual-Profile DSP
+# not-uapp `v0.3-alpha`: Bit-Perfect USB DAC Player, Native 5-Band PEQ & Samsung Dual-Profile DSP
 
 Dual-profile Samsung audio manager and direct userspace `usbdevfs` bit-perfect USB DAC player (`com.notuapp.audio`) with a live 3-theme **Jetpack Compose Material 3** mobile UI, real-time 64-bit native 5-band PEQ, visual 5-stage Signal Flow graph, and automated GitHub Actions CI/Release builds for **Samsung Galaxy M15 5G** (`SM-M156B`, Android 16 / One UI 8.5, MediaTek `mt6835`, non-rooted) + **Kinera Celest Ruyi** (`Realtek USB2.0 Audio`, `VID=0x0BDA`, `PID=0x4BE2`).
 

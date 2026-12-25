@@ -13,8 +13,8 @@ android {
         applicationId = "com.notuapp.audio"
         minSdk = 29
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2-alpha"
+        versionCode = 3
+        versionName = "0.3-alpha"
         buildConfigField("String", "RELEASE_CODENAME", "\"alpha\"")
 
         ndk {
@@ -24,8 +24,7 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
-                cFlags += "-O2"
-                cppFlags += listOf("-std=c++17", "-O2")
+                cppFlags += "-std=c++17"
             }
         }
     }
@@ -37,7 +36,10 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isDebuggable = false
+            isJniDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -64,6 +66,14 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
+        }
+        resources {
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "/META-INF/DEPENDENCIES",
+                "/META-INF/INDEX.LIST",
+                "DebugProbesKt.bin"
+            )
         }
     }
 

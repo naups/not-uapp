@@ -94,7 +94,7 @@ class NotUappVerificationSuiteTest {
 
         composeRule.onNodeWithTag("tab_settings").performClick()
         composeRule.onNodeWithTag("screen_settings").assertIsDisplayed()
-        composeRule.onNodeWithTag("app_version_label").performScrollTo().assertTextContains("v0.2-alpha")
+        composeRule.onNodeWithTag("app_version_label").performScrollTo().assertTextContains("v${BuildConfig.VERSION_NAME}")
 
         composeRule.onNodeWithTag("theme_option_midnight_violet_wave").performScrollTo().performClick()
         composeRule.onNodeWithTag("tab_player").performClick()
