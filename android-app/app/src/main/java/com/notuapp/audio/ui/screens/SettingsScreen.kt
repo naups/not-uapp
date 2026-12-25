@@ -16,20 +16,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Terminal
-import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.HorizontalDivider
@@ -374,7 +370,10 @@ fun SettingsScreen(
                 }
                 Slider(
                     value = state.settings.startupVolumeCap.toFloat(),
-                    onValueChange = { onStartupVolumeCapChange(it.roundToInt()) },
+                    onValueChange = {
+                        val cap = it.roundToInt()
+                        if (cap != state.settings.startupVolumeCap) onStartupVolumeCapChange(cap)
+                    },
                     valueRange = 5f..100f,
                     colors = SliderDefaults.colors(
                         thumbColor = p.primaryAccent,
@@ -541,7 +540,7 @@ private fun SettingsToggleRow(
             onCheckedChange = onCheckedChange,
             modifier = Modifier.testTag(tag),
             colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
+                checkedThumbColor = p.onPrimaryAccent,
                 checkedTrackColor = p.primaryAccent,
                 uncheckedThumbColor = Color.White,
                 uncheckedTrackColor = p.cardSurfaceElevated

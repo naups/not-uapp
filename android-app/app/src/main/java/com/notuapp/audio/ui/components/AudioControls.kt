@@ -31,6 +31,12 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,6 +70,32 @@ import kotlin.math.sin
 /**
  * Theme 1 (Material 3 Expressive): Squiggly sine-wave progress scrubber matching Stitch v2.
  */
+private fun Modifier.horizontalScrub(
+    onDragStartFrac: (Float) -> Unit,
+    onDragFrac: (Float) -> Unit,
+    onDragFinish: () -> Unit,
+    onDragAbort: () -> Unit,
+    onTapFrac: (Float) -> Unit
+): Modifier = this
+    .pointerInput(Unit) {
+        detectTapGestures { pos ->
+            if (size.width > 0) onTapFrac((pos.x / size.width).coerceIn(0f, 1f))
+        }
+    }
+    .pointerInput(Unit) {
+        detectHorizontalDragGestures(
+            onDragStart = { offset ->
+                if (size.width > 0) onDragStartFrac((offset.x / size.width).coerceIn(0f, 1f))
+            },
+            onDragCancel = onDragAbort,
+            onDragEnd = onDragFinish,
+            onHorizontalDrag = { change, _ ->
+                change.consume()
+                if (size.width > 0) onDragFrac((change.position.x / size.width).coerceIn(0f, 1f))
+            }
+        )
+    }
+
 @Composable
 fun WavyProgressScrubber(
     progress: Float,
@@ -72,7 +104,10 @@ fun WavyProgressScrubber(
     trackColor: Color,
     modifier: Modifier = Modifier
 ) {
-    val clamped = progress.coerceIn(0f, 1f)
+    val currentOnSeek by rememberUpdatedState(onSeek)
+    var isDragging by remember { mutableStateOf(false) }
+    var dragProgress by remember { mutableFloatStateOf(progress.coerceIn(0f, 1f)) }
+    val clamped = if (isDragging) dragProgress else progress.coerceIn(0f, 1f)
     Canvas(
         modifier = modifier
             .fillMaxWidth()
@@ -82,56 +117,53 @@ fun WavyProgressScrubber(
                 contentDescription = "Wavy progress scrubber"
                 stateDescription = "${(clamped * 100).roundToInt()}%"
             }
-            .pointerInput(onSeek) {
-                detectTapGestures { pos ->
-                    if (size.width > 0) onSeek((pos.x / size.width).coerceIn(0f, 1f))
-                }
-            }
-            .pointerInput(onSeek) {
-                detectHorizontalDragGestures { change, _ ->
-                    change.consume()
-                    if (size.width > 0) onSeek((change.position.x / size.width).coerceIn(0f, 1f))
-                }
-            }
+            .horizontalScrub(
+                onDragStartFrac = { isDragging = true; dragProgress = it },
+                onDragFrac = { dragProgress = it },
+                onDragFinish = { currentOnSeek(dragProgress); isDragging = false },
+                onDragAbort = { isDragging = false },
+                onTapFrac = { currentOnSeek(it) }
+            )
     ) {
+        if (size.width <= 0f) return@Canvas
         val midY = size.height / 2f
-        val thumbX = (size.width * clamped).coerceIn(10f, size.width - 10f)
+        val pad = 7.dp.toPx().coerceAtMost(size.width / 2f)
+        val thumbX = pad + (size.width - pad * 2f).coerceAtLeast(0f) * clamped
 
-        // Inactive flat line on the right
         drawLine(
             color = trackColor,
             start = Offset(thumbX, midY),
-            end = Offset(size.width, midY),
+            end = Offset(size.width - pad, midY),
             strokeWidth = 4.dp.toPx(),
             cap = StrokeCap.Round
         )
 
-        // Active wavy sine path on the left
-        val wavePath = Path()
-        val amp = 4.5.dp.toPx()
-        val waveLen = 22.dp.toPx()
-        val step = 2.dp.toPx()
-        var x = 0f
-        var started = false
-        while (x <= thumbX) {
-            val y = midY + sin((x / waveLen) * 2.0 * PI).toFloat() * amp
-            if (!started) {
-                wavePath.moveTo(x, y)
-                started = true
-            } else {
-                wavePath.lineTo(x, y)
+        if (clamped > 0f && thumbX > pad) {
+            val wavePath = Path()
+            val amp = 4.5.dp.toPx()
+            val waveLen = 22.dp.toPx()
+            val step = 2.dp.toPx()
+            var x = pad
+            var started = false
+            while (x <= thumbX) {
+                val y = midY + sin(((x - pad) / waveLen) * 2.0 * PI).toFloat() * amp
+                if (!started) {
+                    wavePath.moveTo(x, y)
+                    started = true
+                } else {
+                    wavePath.lineTo(x, y)
+                }
+                x += step
             }
-            x += step
-        }
-        if (started) {
-            drawPath(
-                path = wavePath,
-                color = activeColor,
-                style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round)
-            )
+            if (started) {
+                drawPath(
+                    path = wavePath,
+                    color = activeColor,
+                    style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round)
+                )
+            }
         }
 
-        // Thumb knob
         drawCircle(
             color = activeColor,
             radius = 7.dp.toPx(),
@@ -151,7 +183,10 @@ fun WaveformProgressScrubber(
     inactiveColor: Color,
     modifier: Modifier = Modifier
 ) {
-    val clamped = progress.coerceIn(0f, 1f)
+    val currentOnSeek by rememberUpdatedState(onSeek)
+    var isDragging by remember { mutableStateOf(false) }
+    var dragProgress by remember { mutableFloatStateOf(progress.coerceIn(0f, 1f)) }
+    val clamped = if (isDragging) dragProgress else progress.coerceIn(0f, 1f)
     val amplitudes = WAVEFORM_PATTERN
     Canvas(
         modifier = modifier
@@ -162,28 +197,25 @@ fun WaveformProgressScrubber(
                 contentDescription = "Waveform progress scrubber"
                 stateDescription = "${(clamped * 100).roundToInt()}%"
             }
-            .pointerInput(onSeek) {
-                detectTapGestures { pos ->
-                    if (size.width > 0) onSeek((pos.x / size.width).coerceIn(0f, 1f))
-                }
-            }
-            .pointerInput(onSeek) {
-                detectHorizontalDragGestures { change, _ ->
-                    change.consume()
-                    if (size.width > 0) onSeek((change.position.x / size.width).coerceIn(0f, 1f))
-                }
-            }
+            .horizontalScrub(
+                onDragStartFrac = { isDragging = true; dragProgress = it },
+                onDragFrac = { dragProgress = it },
+                onDragFinish = { currentOnSeek(dragProgress); isDragging = false },
+                onDragAbort = { isDragging = false },
+                onTapFrac = { currentOnSeek(it) }
+            )
     ) {
+        if (size.width <= 0f) return@Canvas
         val count = amplitudes.size
         val slotW = size.width / count
         val barW = (slotW * 0.48f).coerceAtLeast(2.dp.toPx())
         val midY = size.height / 2f
-        val activeIndex = (clamped * count).toInt()
+        val activeCount = (clamped * count).roundToInt()
         for (i in 0 until count) {
             val barH = (size.height * amplitudes[i]).coerceAtLeast(4.dp.toPx())
             val x = i * slotW + (slotW - barW) / 2f
             drawRoundRect(
-                color = if (i <= activeIndex) activeColor else inactiveColor,
+                color = if (i < activeCount) activeColor else inactiveColor,
                 topLeft = Offset(x, midY - barH / 2f),
                 size = Size(barW, barH),
                 cornerRadius = CornerRadius(barW / 2f, barW / 2f)
@@ -210,10 +242,13 @@ fun OneUiSteppedVolumeSlider(
     accentColor: Color,
     trackColor: Color,
     thumbInnerColor: Color,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
     val clamped = percent.coerceIn(0, 100)
     val frac = clamped / 100f
+    val currentPercent by rememberUpdatedState(clamped)
+    val currentOnVolumeChange by rememberUpdatedState(onVolumeChange)
     Canvas(
         modifier = modifier
             .fillMaxWidth()
@@ -223,27 +258,39 @@ fun OneUiSteppedVolumeSlider(
                 contentDescription = "DAC Hardware Volume"
                 stateDescription = "$clamped%"
             }
-            .pointerInput(onVolumeChange) {
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                val padPx = 10.dp.toPx()
                 detectTapGestures { pos ->
-                    if (size.width > 0) {
-                        val step = ((pos.x / size.width).coerceIn(0f, 1f) * 10f).roundToInt() * 10
-                        onVolumeChange(step.coerceIn(0, 100))
-                    }
+                    val usable = (size.width - padPx * 2f).coerceAtLeast(1f)
+                    val ratio = ((pos.x - padPx) / usable).coerceIn(0f, 1f)
+                    val next = ((ratio * 10f).roundToInt() * 10).coerceIn(0, 100)
+                    if (next != currentPercent) currentOnVolumeChange(next)
                 }
             }
-            .pointerInput(onVolumeChange) {
-                detectHorizontalDragGestures { change, _ ->
-                    change.consume()
-                    if (size.width > 0) {
-                        val pct = ((change.position.x / size.width).coerceIn(0f, 1f) * 100f).roundToInt()
-                        onVolumeChange(pct.coerceIn(0, 100))
+            .pointerInput(enabled) {
+                if (!enabled) return@pointerInput
+                val padPx = 10.dp.toPx()
+                var lastPct = currentPercent
+                detectHorizontalDragGestures(
+                    onDragStart = { lastPct = currentPercent },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val usable = (size.width - padPx * 2f).coerceAtLeast(1f)
+                        val ratio = ((change.position.x - padPx) / usable).coerceIn(0f, 1f)
+                        val next = (ratio * 100f).roundToInt().coerceIn(0, 100)
+                        if (next != lastPct) {
+                            lastPct = next
+                            currentOnVolumeChange(next)
+                        }
                     }
-                }
+                )
             }
     ) {
+        if (size.width <= 0f) return@Canvas
         val midY = size.height / 2f
-        val pad = 10.dp.toPx()
-        val usableW = (size.width - pad * 2).coerceAtLeast(1f)
+        val pad = 10.dp.toPx().coerceAtMost(size.width / 2f)
+        val usableW = (size.width - pad * 2f).coerceAtLeast(1f)
         val activeX = pad + usableW * frac
 
         // Track background
@@ -302,7 +349,8 @@ fun ExpressiveVerticalPeq(
     pinkAccent: Color,
     blueAccent: Color,
     trackColor: Color,
-    textColor: Color
+    textColor: Color,
+    enabled: Boolean = true
 ) {
     val labels = com.notuapp.audio.ui.DspEqPreset.PEQ_BAND_LABELS
     Row(
@@ -310,6 +358,8 @@ fun ExpressiveVerticalPeq(
         horizontalArrangement = Arrangement.SpaceEvenly
     ) {
         bandsDb.take(5).forEachIndexed { idx, gain ->
+            val currentGain by rememberUpdatedState(gain)
+            val currentOnBandChange by rememberUpdatedState(onBandChange)
             val norm = ((gain + 6f) / 12f).coerceIn(0.05f, 1f)
             val fill = when (idx) {
                 0, 4 -> pinkAccent
@@ -337,30 +387,41 @@ fun ExpressiveVerticalPeq(
                         .semantics {
                             contentDescription = "PEQ band ${labels[idx]}"
                             stateDescription = "${"%.1f".format(gain)} dB"
-                            onClick {
-                                val next = if (gain >= 4.5f) -3.0f else gain + 1.5f
-                                onBandChange(idx, next)
-                                true
+                            if (enabled) {
+                                onClick {
+                                    val next = if (currentGain >= 4.5f) -3.0f else currentGain + 1.5f
+                                    currentOnBandChange(idx, next)
+                                    true
+                                }
                             }
                         }
-                        .pointerInput(idx, onBandChange) {
+                        .pointerInput(idx, enabled) {
+                            if (!enabled) return@pointerInput
                             detectTapGestures { pos ->
                                 if (size.height > 0) {
                                     val ratio = (1f - (pos.y / size.height)).coerceIn(0f, 1f)
-                                    val db = ((ratio * 12f - 6f) * 2f).roundToInt() / 2f
-                                    onBandChange(idx, db.coerceIn(-6f, 6f))
+                                    val db = (((ratio * 12f - 6f) * 2f).roundToInt() / 2f).coerceIn(-6f, 6f)
+                                    if (db != currentGain) currentOnBandChange(idx, db)
                                 }
                             }
                         }
-                        .pointerInput(idx, onBandChange) {
-                            detectVerticalDragGestures { change, _ ->
-                                change.consume()
-                                if (size.height > 0) {
-                                    val ratio = (1f - (change.position.y / size.height)).coerceIn(0f, 1f)
-                                    val db = ((ratio * 12f - 6f) * 2f).roundToInt() / 2f
-                                    onBandChange(idx, db.coerceIn(-6f, 6f))
+                        .pointerInput(idx, enabled) {
+                            if (!enabled) return@pointerInput
+                            var lastDb = currentGain
+                            detectVerticalDragGestures(
+                                onDragStart = { lastDb = currentGain },
+                                onVerticalDrag = { change, _ ->
+                                    change.consume()
+                                    if (size.height > 0) {
+                                        val ratio = (1f - (change.position.y / size.height)).coerceIn(0f, 1f)
+                                        val db = (((ratio * 12f - 6f) * 2f).roundToInt() / 2f).coerceIn(-6f, 6f)
+                                        if (db != lastDb) {
+                                            lastDb = db
+                                            currentOnBandChange(idx, db)
+                                        }
+                                    }
                                 }
-                            }
+                            )
                         },
                     contentAlignment = Alignment.BottomCenter
                 ) {

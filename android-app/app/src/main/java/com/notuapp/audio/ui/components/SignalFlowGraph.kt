@@ -87,7 +87,7 @@ fun SignalFlowGraph(
                 title = state.trackTitle,
                 detail = "${tel.codecLabel} · ${formatSampleRate(state.sampleRateHz)} / ${state.bitDepth}-bit",
                 icon = Icons.Rounded.MusicNote,
-                accent = p.primaryAccent,
+                accent = p.accentForeground,
                 active = true
             )
             isExternalPlaying -> SignalNode(
@@ -159,7 +159,7 @@ fun SignalFlowGraph(
                 title = "not-uapp 5-Band PEQ (${state.usbDacPreset.label})",
                 detail = "64-bit Double Biquad · Bit-Perfect OFF · Auto Headroom",
                 icon = Icons.Rounded.Equalizer,
-                accent = p.primaryAccent,
+                accent = p.accentForeground,
                 active = true
             )
             else -> SignalNode(
@@ -199,8 +199,10 @@ fun SignalFlowGraph(
         },
         // 5. Output Stage
         if (state.dacConnected) {
+            val fuId = hw.featureUnitId.takeIf { it > 0 } ?: tel.featureUnitId.takeIf { it > 0 }
             val volDetail = if (isDirectUsb) {
-                "HW FU ID ${hw.featureUnitId.takeIf { it > 0 } ?: tel.featureUnitId} · ${state.hardwareVolumePercent}% (${state.hardwareVolumeDb?.let { "%.1f dB".format(it) } ?: "Direct"})"
+                val fuLabel = if (fuId != null) "HW FU ID $fuId" else "Direct Gain"
+                "$fuLabel · ${state.hardwareVolumePercent}% (${state.hardwareVolumeDb?.let { String.format(java.util.Locale.US, "%.1f dB", it) } ?: "Direct"})"
             } else {
                 "System Volume Control · HW Gain 100% (0.0 dB)"
             }
@@ -209,7 +211,7 @@ fun SignalFlowGraph(
                 title = "IEM / Headphones",
                 detail = volDetail,
                 icon = Icons.Rounded.Headphones,
-                accent = if (isDirectUsb || isExternalPlaying) p.primaryAccent else p.textMuted,
+                accent = if (isDirectUsb || isExternalPlaying) p.accentForeground else p.textMuted,
                 active = isDirectUsb || isExternalPlaying
             )
         } else {

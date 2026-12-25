@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.util.Log
 
 data class LocalAudioTrack(
     val id: Long,
@@ -21,6 +22,8 @@ data class LocalAudioTrack(
 )
 
 object LocalLibraryScanner {
+    private const val TAG = "NotUappScan"
+
     fun scanAudioLibrary(context: Context, maxResults: Int = 250): List<LocalAudioTrack> {
         val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
@@ -41,13 +44,17 @@ object LocalLibraryScanner {
             }
         }.toTypedArray()
 
-        val selection = "${MediaStore.Audio.Media.IS_MUSIC} != 0 OR " +
-            "${MediaStore.Audio.Media.MIME_TYPE} IN ('audio/flac', 'audio/x-wav', 'audio/wav')"
         val sortOrder = "${MediaStore.Audio.Media.DATE_MODIFIED} DESC"
+        val losslessSelection =
+            "${MediaStore.Audio.Media.MIME_TYPE} IN ('audio/flac', 'audio/x-flac', 'audio/wav', 'audio/x-wav', 'audio/wave', 'audio/vnd.wave') " +
+                "OR ${MediaStore.Audio.Media.DISPLAY_NAME} LIKE '%.flac' " +
+                "OR ${MediaStore.Audio.Media.DISPLAY_NAME} LIKE '%.wav'"
 
         val tracks = mutableListOf<LocalAudioTrack>()
+        val seenIds = mutableSetOf<Long>()
+
         runCatching {
-            context.contentResolver.query(collection, projection, selection, null, sortOrder)?.use { c ->
+            context.contentResolver.query(collection, projection, losslessSelection, null, sortOrder)?.use { c ->
                 val idCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
                 val titleCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
                 val artistCol = c.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
@@ -61,18 +68,13 @@ object LocalLibraryScanner {
 
                 while (c.moveToNext() && tracks.size < maxResults) {
                     val id = c.getLong(idCol)
+                    if (!seenIds.add(id)) continue
                     val displayName = c.getString(nameCol) ?: "audio"
                     val mime = c.getString(mimeCol) ?: "audio/*"
                     val ext = displayName.substringAfterLast('.', "").uppercase()
                     val isFlac = ext == "FLAC" || mime.contains("flac", ignoreCase = true)
                     val isWav = ext == "WAV" || mime.contains("wav", ignoreCase = true)
-                    val isLossless = isFlac || isWav
-                    val badge = when {
-                        isFlac -> "FLAC"
-                        isWav -> "WAV"
-                        ext.isNotBlank() -> ext.take(5)
-                        else -> "AUDIO"
-                    }
+                    val badge = if (isFlac) "FLAC" else if (isWav) "WAV" else ext.take(5).ifBlank { "AUDIO" }
                     val relPath = if (relPathCol >= 0) c.getString(relPathCol).orEmpty() else ""
                     val folder = relPath.trim('/').substringAfterLast('/', "Music").ifBlank { "Music" }
                     val rawTitle = c.getString(titleCol).orEmpty().ifBlank { displayName.substringBeforeLast('.') }
@@ -91,13 +93,15 @@ object LocalLibraryScanner {
                             durationMs = c.getLong(durCol).coerceAtLeast(0L),
                             mimeType = mime,
                             formatBadge = badge,
-                            isLossless = isLossless,
+                            isLossless = isFlac || isWav,
                             contentUri = ContentUris.withAppendedId(collection, id)
                         )
                     )
                 }
             }
+        }.onFailure {
+            Log.w(TAG, "MediaStore query failed: ${it.message}")
         }
-        return tracks.sortedWith(compareByDescending<LocalAudioTrack> { it.isLossless }.thenBy { it.title.lowercase() })
+        return tracks.sortedBy { it.title.lowercase() }
     }
 }

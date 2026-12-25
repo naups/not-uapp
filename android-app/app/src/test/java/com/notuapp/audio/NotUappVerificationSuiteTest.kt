@@ -5,6 +5,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
@@ -13,10 +14,12 @@ import com.notuapp.audio.ui.AudioBackendGateway
 import com.notuapp.audio.ui.DspEqPreset
 import com.notuapp.audio.ui.DspProfileMode
 import com.notuapp.audio.ui.HardwareStatusSnapshot
+import com.notuapp.audio.ui.LibraryFilter
 import com.notuapp.audio.ui.NotUappApp
 import com.notuapp.audio.ui.NotUappController
 import com.notuapp.audio.ui.PlaybackStartResult
 import com.notuapp.audio.ui.SignalPathTelemetry
+import com.notuapp.audio.ui.TelemetryPollResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,11 +39,6 @@ import org.robolectric.annotation.Config
 import java.io.File
 import java.nio.file.Files
 
-/**
- * End-to-end JVM + Robolectric + Compose UI verification suite driving the real NotUappApp
- * composable hierarchy, NotUappController, and Preferences DataStore persistence.
- * Hardware USB/Kernel/Network boundaries are isolated strictly behind AudioBackendGateway.
- */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w390dp-h844dp-xxhdpi")
 class NotUappVerificationSuiteTest {
@@ -91,11 +89,9 @@ class NotUappVerificationSuiteTest {
             )
         }
 
-        // Default: Material 3 Expressive (wavy scrubber + M3E player)
         composeRule.onNodeWithTag("screen_player_m3e").assertIsDisplayed()
         composeRule.onNodeWithTag("scrubber_wavy").assertIsDisplayed()
 
-        // Navigate to Settings -> verify v0.2-alpha version label & switch to Midnight Violet Wave
         composeRule.onNodeWithTag("tab_settings").performClick()
         composeRule.onNodeWithTag("screen_settings").assertIsDisplayed()
         composeRule.onNodeWithTag("app_version_label").performScrollTo().assertTextContains("v0.2-alpha")
@@ -105,14 +101,12 @@ class NotUappVerificationSuiteTest {
         composeRule.onNodeWithTag("screen_player_violet").assertIsDisplayed()
         composeRule.onNodeWithTag("scrubber_waveform").assertIsDisplayed()
 
-        // Switch to Samsung One UI 8.5 -> verify stepped volume slider & AMOLED player
         composeRule.onNodeWithTag("tab_settings").performClick()
         composeRule.onNodeWithTag("theme_option_samsung_one_ui_85").performScrollTo().performClick()
         composeRule.onNodeWithTag("tab_player").performClick()
         composeRule.onNodeWithTag("screen_player_oneui").assertIsDisplayed()
         composeRule.onNodeWithTag("oneui_stepped_volume").performScrollTo().assertIsDisplayed()
 
-        // Side-effect verification: DataStore file actually persisted Samsung One UI 8.5
         val persistedTheme = runBlocking { preferences.settingsFlow.first().theme }
         assertEquals(AppThemeId.SAMSUNG_ONE_UI_85, persistedTheme)
     }
@@ -127,59 +121,60 @@ class NotUappVerificationSuiteTest {
             )
         }
 
-        // Before playback, sample rate & bit depth are NOT hardcoded (Standby = 0)
         assertEquals(0, controller.uiState.value.sampleRateHz)
         assertEquals(0, controller.uiState.value.bitDepth)
 
-        // Start playback from scanned local FLAC track via Library tab
         composeRule.onNodeWithTag("tab_library").performClick()
         composeRule.onNodeWithTag("screen_library").assertIsDisplayed()
         controller.playLocalTrack(fakeBackend.sampleTracks.first())
         composeRule.waitForIdle()
 
-        // Assert Player active with bit-perfect state
         assertTrue(controller.uiState.value.isPlaying)
         assertTrue(controller.uiState.value.bitPerfectActive)
         assertEquals(DriverOwner.NOT_UAPP_DIRECT, controller.uiState.value.driverOwner)
         assertEquals(96000, controller.uiState.value.sampleRateHz)
         assertEquals(24, controller.uiState.value.bitDepth)
 
-        // Pause -> retains state during grace period
         composeRule.onNodeWithTag("btn_play_pause").performScrollTo().performClick()
         assertTrue(controller.uiState.value.isPaused)
         assertFalse(controller.uiState.value.isPlaying)
         assertTrue(fakeBackend.pausedState)
 
-        // Resume
         composeRule.onNodeWithTag("btn_play_pause").performClick()
         assertTrue(controller.uiState.value.isPlaying)
         assertFalse(fakeBackend.pausedState)
 
-        // Seek to 50%
         controller.seekToFraction(0.5f)
         assertEquals(120_000L, fakeBackend.lastSeekMs)
 
-        // Mute & unmute hardware volume
         composeRule.onNodeWithTag("btn_mute").performScrollTo().performClick()
         assertEquals(0, controller.uiState.value.hardwareVolumePercent)
+        assertEquals(0, fakeBackend.lastVolumePercent)
         composeRule.onNodeWithTag("btn_mute").performClick()
         assertTrue(controller.uiState.value.hardwareVolumePercent > 0)
+        assertEquals(controller.uiState.value.hardwareVolumePercent, fakeBackend.lastVolumePercent)
 
-        // Open Signal Path verification sheet -> verify centered status pill & 5-stage SignalFlowGraph
         composeRule.onNodeWithTag("signal_path_pill").performScrollTo().performClick()
         composeRule.onNodeWithTag("sheet_signal_path").assertIsDisplayed()
         composeRule.onNodeWithTag("sheet_signal_status_pill").assertIsDisplayed()
         composeRule.onNodeWithTag("signal_flow_graph").assertIsDisplayed()
+        composeRule.onNodeWithText("EXACT MATCH").assertIsDisplayed()
         controller.toggleSignalPathSheet(false)
         composeRule.waitForIdle()
 
-        // Stop & Rebind releases DAC cleanly and resets sample rate to standby
+        // Stop & Rebind clears stale SHA-256 EXACT MATCH proof
         composeRule.onNodeWithTag("btn_stop_rebind").performScrollTo().performClick()
         assertTrue(fakeBackend.rebindCount >= 1)
         assertFalse(controller.uiState.value.isPlaying)
         assertFalse(controller.uiState.value.bitPerfectActive)
         assertEquals(0, controller.uiState.value.sampleRateHz)
         assertEquals(DriverOwner.ANDROID_ALSA, controller.uiState.value.driverOwner)
+        assertFalse(controller.uiState.value.telemetry.exactMatch)
+
+        composeRule.onNodeWithTag("signal_path_pill").performScrollTo().performClick()
+        composeRule.onNodeWithTag("sheet_signal_path").assertIsDisplayed()
+        composeRule.onNodeWithText("AWAITING STREAM").assertIsDisplayed()
+        composeRule.onNodeWithText("EXACT MATCH").assertDoesNotExist()
     }
 
     @Test
@@ -192,40 +187,37 @@ class NotUappVerificationSuiteTest {
             )
         }
 
-        // Start playback in Bit-Perfect mode first
         controller.playLocalTrack(fakeBackend.sampleTracks.first())
         composeRule.waitForIdle()
         assertTrue(controller.uiState.value.settings.bitPerfectOutput)
         assertTrue(controller.uiState.value.bitPerfectActive)
         assertFalse(fakeBackend.lastPeqEnabled)
 
-        // Open DAC & DSP in Theme 1 (Material 3 Expressive) -> select Bass+
         composeRule.onNodeWithTag("tab_dac_dsp").performClick()
         composeRule.onNodeWithTag("card_dac_hardware_status").assertIsDisplayed()
         composeRule.onNodeWithTag("dsp_coupling_status_note").performScrollTo()
         composeRule.onNodeWithTag("preset_bass_plus").performScrollTo().performClick()
         composeRule.waitForIdle()
 
-        // Strict 2-way coupling: Bass+ turns Bit-Perfect OFF & enables native PEQ
         assertEquals(DspEqPreset.BASS_PLUS, controller.uiState.value.usbDacPreset)
+        assertEquals(DspEqPreset.BASS_PLUS, fakeBackend.lastAppliedDspPreset)
         assertFalse(controller.uiState.value.settings.bitPerfectOutput)
         assertFalse(controller.uiState.value.bitPerfectActive)
         assertTrue(fakeBackend.lastPeqEnabled)
 
-        // Bug #1 fix: Clicking USB DAC again or switching Phone Speaker -> USB DAC NEVER resets Bass+
         composeRule.onNodeWithTag("dsp_profile_usb_dac").performScrollTo().performClick()
+        assertEquals(DspProfileMode.USB_DAC, fakeBackend.lastAppliedDspMode)
         assertEquals(DspEqPreset.BASS_PLUS, controller.uiState.value.usbDacPreset)
         composeRule.onNodeWithTag("dsp_profile_phone_speaker").performScrollTo().performClick()
+        assertEquals(DspProfileMode.PHONE_SPEAKER, fakeBackend.lastAppliedDspMode)
         composeRule.onNodeWithTag("dsp_profile_usb_dac").performScrollTo().performClick()
         assertEquals(DspEqPreset.BASS_PLUS, controller.uiState.value.usbDacPreset)
 
-        // Adjust M3E PEQ band -> switches to Custom & updates native C++ PEQ gains
         controller.updatePeqBand(0, 5.0f)
         composeRule.waitForIdle()
         assertEquals(DspEqPreset.CUSTOM, controller.uiState.value.usbDacPreset)
         assertEquals(5.0f, fakeBackend.lastPeqGains[0], 0.01f)
 
-        // Toggle Bit-Perfect ON -> switches USB DAC to Off (Bit-Perfect) & disables native PEQ
         controller.setBitPerfectOutput(true)
         composeRule.waitForIdle()
         assertEquals(DspEqPreset.OFF_BIT_PERFECT, controller.uiState.value.usbDacPreset)
@@ -233,14 +225,12 @@ class NotUappVerificationSuiteTest {
         assertTrue(controller.uiState.value.bitPerfectActive)
         assertFalse(fakeBackend.lastPeqEnabled)
 
-        // Toggle Bit-Perfect OFF -> restores Custom without wiping saved curve!
         controller.setBitPerfectOutput(false)
         composeRule.waitForIdle()
         assertEquals(DspEqPreset.CUSTOM, controller.uiState.value.usbDacPreset)
         assertTrue(fakeBackend.lastPeqEnabled)
         assertEquals(5.0f, fakeBackend.lastPeqGains[0], 0.01f)
 
-        // Verify Theme 2 (Midnight Violet Wave) and Theme 3 (One UI 8.5) both have full presets & 5-band PEQ
         controller.selectTheme(AppThemeId.MIDNIGHT_VIOLET_WAVE)
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("screen_dac_dsp_violet").assertIsDisplayed()
@@ -264,13 +254,11 @@ class NotUappVerificationSuiteTest {
             )
         }
 
-        // Play local FLAC and seek to 45s
         controller.playLocalTrack(fakeBackend.sampleTracks.first())
         controller.seekToMs(45_000L)
         composeRule.waitForIdle()
         assertTrue(controller.uiState.value.isPlaying)
 
-        // Another app (e.g. YouTube Music Morphe) requests AudioFocus -> immediate release & rebind
         controller.onAudioFocusLost(permanent = true)
         composeRule.waitForIdle()
         assertEquals(1, fakeBackend.rebindCount)
@@ -279,14 +267,12 @@ class NotUappVerificationSuiteTest {
         assertEquals(45_000L, controller.uiState.value.savedResumePositionMs)
         composeRule.onNodeWithTag("banner_auto_released").performScrollTo().assertIsDisplayed()
 
-        // Tap Play -> seamlessly re-claims DAC and seeks back to 45_000 ms!
         composeRule.onNodeWithTag("btn_play_pause").performScrollTo().performClick()
         composeRule.waitForIdle()
         assertTrue(controller.uiState.value.isPlaying)
         assertFalse(controller.uiState.value.autoReleasedForSystem)
         assertEquals(45_000L, fakeBackend.lastSeekMs)
 
-        // Pause + user switches apps (onAppBackgrounded) -> proactively releases BEFORE external AudioTrack opens!
         controller.togglePlayPause()
         assertTrue(controller.uiState.value.isPaused)
         controller.onAppBackgrounded()
@@ -294,6 +280,77 @@ class NotUappVerificationSuiteTest {
         assertEquals(2, fakeBackend.rebindCount)
         assertTrue(controller.uiState.value.autoReleasedForSystem)
         assertEquals(DriverOwner.ANDROID_ALSA, controller.uiState.value.driverOwner)
+    }
+
+    @Test
+    fun idempotentPlayPause_andRepeatRestart_andVolumeGate_andOneUiFilters() {
+        composeRule.setContent {
+            NotUappApp(
+                controller = controller,
+                onPickSafFile = {},
+                onRequestMediaPermissionOrScan = {}
+            )
+        }
+
+        controller.playLocalTrack(fakeBackend.sampleTracks.first())
+        composeRule.waitForIdle()
+        assertTrue(controller.uiState.value.isPlaying)
+
+        // Calling play() while already playing is a no-op
+        controller.play()
+        assertTrue(controller.uiState.value.isPlaying)
+        assertFalse(controller.uiState.value.isPaused)
+
+        // Calling pause() twice stays paused (never flips back to playing)
+        controller.pause()
+        controller.pause()
+        assertTrue(controller.uiState.value.isPaused)
+        assertFalse(controller.uiState.value.isPlaying)
+
+        // Resume then enable repeat and simulate natural EOF via pollTelemetryOnce()
+        controller.play()
+        controller.toggleRepeat()
+        fakeBackend.nativeRunning = false
+        val startsBefore = fakeBackend.localStartCount
+        controller.pollTelemetryOnce()
+        composeRule.waitForIdle()
+        assertTrue(fakeBackend.localStartCount > startsBefore)
+        assertTrue(controller.uiState.value.isPlaying)
+
+        // Hardware volume control toggle gates backend volume writes
+        controller.setHardwareVolumeControl(false)
+        fakeBackend.lastVolumePercent = -1
+        controller.setHardwareVolume(75)
+        assertEquals(-1, fakeBackend.lastVolumePercent)
+
+        // One UI 8.5 Library exposes all 4 filter chips so users can return to SONGS/FOLDERS
+        controller.selectTheme(AppThemeId.SAMSUNG_ONE_UI_85)
+        composeRule.onNodeWithTag("tab_library").performClick()
+        composeRule.onNodeWithTag("filter_hires").performClick()
+        assertEquals(LibraryFilter.HIRES, controller.uiState.value.libraryFilter)
+        composeRule.onNodeWithTag("filter_youtube").performClick()
+        assertEquals(LibraryFilter.YOUTUBE, controller.uiState.value.libraryFilter)
+        composeRule.onNodeWithTag("filter_folders").performClick()
+        assertEquals(LibraryFilter.FOLDERS, controller.uiState.value.libraryFilter)
+        composeRule.onNodeWithTag("filter_songs").performClick()
+        assertEquals(LibraryFilter.SONGS, controller.uiState.value.libraryFilter)
+    }
+
+    @Test
+    fun failedAutoResume_recoversOnNextPlayTap() {
+        controller.playLocalTrack(fakeBackend.sampleTracks.first())
+        controller.onAudioFocusLost(permanent = true)
+        assertTrue(controller.uiState.value.autoReleasedForSystem)
+
+        fakeBackend.failNextLocalStart = true
+        controller.play()
+        assertFalse(controller.uiState.value.isPlaying)
+        assertTrue(controller.uiState.value.autoReleasedForSystem)
+
+        fakeBackend.failNextLocalStart = false
+        controller.play()
+        assertTrue(controller.uiState.value.isPlaying)
+        assertFalse(controller.uiState.value.autoReleasedForSystem)
     }
 
     @Test
@@ -319,7 +376,7 @@ class NotUappVerificationSuiteTest {
         assertTrue(controller.uiState.value.isPlaying)
         assertEquals(2, controller.uiState.value.queue.size)
         assertEquals(48000, controller.uiState.value.sampleRateHz)
-        assertEquals("Acoustic Reference Live", controller.uiState.value.trackTitle)
+        assertTrue(fakeBackend.lastYouTubeUrl.contains("abc111"))
     }
 
     @Test
@@ -354,7 +411,12 @@ class NotUappVerificationSuiteTest {
 
     private class FakeAudioBackendGateway : AudioBackendGateway {
         var pausedState = false
+        var nativeRunning = false
+        var failNextLocalStart = false
+        var localStartCount = 0
         var lastSeekMs = -1L
+        var lastVolumePercent = -1
+        var lastYouTubeUrl = ""
         var rebindCount = 0
         var exclusiveClaimed = false
         var lastAppliedDspMode: DspProfileMode? = null
@@ -423,8 +485,13 @@ class NotUappVerificationSuiteTest {
         override suspend fun scanLocalTracks(): List<LocalAudioTrack> = sampleTracks
 
         override suspend fun playLocalTrack(track: LocalAudioTrack, startupVolumeCap: Int): PlaybackStartResult {
+            if (failNextLocalStart) {
+                return PlaybackStartResult(false, errorMessage = "USB DAC not connected")
+            }
             pausedState = false
+            nativeRunning = true
             exclusiveClaimed = true
+            localStartCount++
             return PlaybackStartResult(
                 success = true,
                 title = track.title,
@@ -435,6 +502,8 @@ class NotUappVerificationSuiteTest {
                 durationMs = track.durationMs,
                 dacName = "Kinera Celest Ruyi",
                 bitPerfect = true,
+                appliedVolumePercent = startupVolumeCap,
+                appliedVolumeDb = -65.625 + (startupVolumeCap / 100.0) * 65.625,
                 telemetry = SignalPathTelemetry(
                     running = true,
                     framesSubmitted = 1_152_000L,
@@ -471,25 +540,30 @@ class NotUappVerificationSuiteTest {
             preferOpus48k: Boolean,
             startupVolumeCap: Int,
             onProgress: (Long, Long) -> Unit,
-            onCompleted: () -> Unit
+            onCompleted: () -> Unit,
+            onRuntimeError: (String) -> Unit
         ): PlaybackStartResult {
             pausedState = false
+            nativeRunning = true
             exclusiveClaimed = true
+            lastYouTubeUrl = input
+            val rate = if (preferOpus48k) 48000 else 44100
             return PlaybackStartResult(
                 success = true,
-                title = "Acoustic Reference Live",
+                title = "Track $input",
                 artist = "Reference Channel",
-                formatBadge = "YT OPUS 48k",
-                sampleRateHz = 48000,
+                formatBadge = if (preferOpus48k) "YT OPUS 48k" else "YT AAC 44k",
+                sampleRateHz = rate,
                 bitDepth = 16,
                 durationMs = 210_000L,
                 dacName = "Kinera Celest Ruyi",
                 bitPerfect = true,
+                appliedVolumePercent = startupVolumeCap,
                 telemetry = SignalPathTelemetry(
                     running = true,
                     exactMatch = !lastPeqEnabled,
                     peqActive = lastPeqEnabled,
-                    codecLabel = "YouTube itag 251 (Opus 160kbps)",
+                    codecLabel = if (preferOpus48k) "YouTube itag 251 (Opus 160kbps)" else "YouTube itag 140 (AAC 128kbps)",
                     decoderLabel = "MediaCodec (AAC DRC Off)"
                 )
             )
@@ -503,15 +577,19 @@ class NotUappVerificationSuiteTest {
             lastSeekMs = positionMs
         }
 
-        override suspend fun setHardwareVolume(percent: Int): Double = -65.625 + (percent / 100.0) * 65.625
+        override suspend fun setHardwareVolume(percent: Int): Double {
+            lastVolumePercent = percent
+            return -65.625 + (percent / 100.0) * 65.625
+        }
 
         override suspend fun setNativePeq(enabled: Boolean, gainsDb: List<Float>) {
             lastPeqEnabled = enabled
             lastPeqGains = gainsDb
         }
 
-        override suspend fun stopAndRebind(): String {
+        override suspend fun stopAndRebind(tryRebind: Boolean): String {
             exclusiveClaimed = false
+            nativeRunning = false
             pausedState = false
             rebindCount++
             return "connect(iface2)=0"
@@ -537,7 +615,7 @@ class NotUappVerificationSuiteTest {
             }
         }
 
-        override suspend fun pollTelemetry(current: SignalPathTelemetry): Pair<SignalPathTelemetry, Triple<Long, Long, Boolean>> =
-            current to Triple(12_000L, 240_000L, pausedState)
+        override suspend fun pollTelemetry(current: SignalPathTelemetry): TelemetryPollResult =
+            TelemetryPollResult(current.copy(running = nativeRunning), 12_000L, 240_000L, pausedState)
     }
 }

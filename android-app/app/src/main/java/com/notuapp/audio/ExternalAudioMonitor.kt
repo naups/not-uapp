@@ -1,5 +1,6 @@
 package com.notuapp.audio
 
+import android.app.NotificationManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -11,6 +12,7 @@ import android.media.session.PlaybackState
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.util.Log
+import java.util.Locale
 
 enum class DriverOwner(val badgeLabel: String) {
     NOT_UAPP_DIRECT("not-uapp Direct (usbdevfs)"),
@@ -37,7 +39,7 @@ data class DacHardwareInfo(
 ) {
     val vidPidLabel: String
         get() = if (vid > 0 || pid > 0) {
-            "VID 0x%04X · PID 0x%04X".format(vid, pid)
+            String.format(Locale.US, "VID 0x%04X · PID 0x%04X", vid, pid)
         } else {
             "USB Audio Class 2.0"
         }
@@ -55,13 +57,13 @@ data class DacHardwareInfo(
 
     val volRangeLabel: String
         get() = if (volMinDb != null && volMaxDb != null) {
-            "%.1f..%.1f dB".format(volMinDb, volMaxDb)
+            String.format(Locale.US, "%.1f..%.1f dB", volMinDb, volMaxDb)
         } else {
             "Direct"
         }
 
     private fun formatCompactKhz(hz: Int): String =
-        if (hz % 1000 == 0) "${hz / 1000}" else "%.1f".format(hz / 1000.0)
+        if (hz % 1000 == 0) "${hz / 1000}" else String.format(Locale.US, "%.1f", hz / 1000.0)
 }
 
 data class ExternalMediaState(
@@ -109,17 +111,8 @@ object ExternalAudioMonitor {
 
     fun isNotificationListenerEnabled(context: Context): Boolean {
         return runCatching {
-            val enabled = Settings.Secure.getString(
-                context.contentResolver,
-                "enabled_notification_listeners"
-            ) ?: return false
-            val target = ComponentName(context, NotUappMediaMonitorService::class.java).flattenToString()
-            val shortTarget = "${context.packageName}/${NotUappMediaMonitorService::class.java.name}"
-            enabled.split(':').any { entry ->
-                entry.equals(target, ignoreCase = true) ||
-                    entry.equals(shortTarget, ignoreCase = true) ||
-                    entry.contains(NotUappMediaMonitorService::class.java.simpleName)
-            }
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return false
+            nm.isNotificationListenerAccessGranted(ComponentName(context, NotUappMediaMonitorService::class.java))
         }.getOrDefault(false)
     }
 

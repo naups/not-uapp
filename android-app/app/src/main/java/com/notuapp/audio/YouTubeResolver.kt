@@ -1,10 +1,12 @@
 package com.notuapp.audio
 
 import android.util.Log
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.MediaFormat
 import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.Page
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.downloader.Downloader
 import org.schabi.newpipe.extractor.downloader.Request
@@ -12,6 +14,7 @@ import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo
 import org.schabi.newpipe.extractor.stream.AudioStream
+import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.io.IOException
@@ -26,7 +29,6 @@ data class ResolvedYouTubeAudio(
     val codec: String,
     val bitrateKbps: Int,
     val mimeType: String,
-    val expectedSampleRate: Int,
     val durationMs: Long
 )
 
@@ -105,9 +107,14 @@ object YouTubeResolver {
 
     fun isPlaylistUrl(rawInput: String?): Boolean {
         val url = extractUrl(rawInput) ?: return false
-        return url.contains("/playlist?", ignoreCase = true) ||
-            (url.contains("list=", ignoreCase = true) && !url.contains("watch?v=", ignoreCase = true))
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        if (parsed.encodedPath.equals("/playlist", ignoreCase = true)) return true
+        val hasList = !parsed.queryParameter("list").isNullOrBlank()
+        val hasVideo = !parsed.queryParameter("v").isNullOrBlank()
+        return hasList && !hasVideo && !parsed.host.equals("youtu.be", ignoreCase = true)
     }
+
+    private const val MAX_PLAYLIST_PAGES = 10
 
     fun resolvePlaylist(sharedText: String, maxItems: Int = 60): ResolvedYouTubePlaylist {
         ensureInit()
@@ -115,6 +122,7 @@ object YouTubeResolver {
             ?: throw IllegalArgumentException("No valid http/https URL in text")
         val info = PlaylistInfo.getInfo(ServiceList.YouTube, url)
         val collected = mutableListOf<YouTubeTrackItem>()
+        val playlistUrl = info.url ?: url
 
         fun appendItems(items: List<StreamInfoItem>) {
             for (item in items) {
@@ -133,16 +141,27 @@ object YouTubeResolver {
 
         appendItems(info.relatedItems.orEmpty())
         var nextPage = info.nextPage
-        while (nextPage != null && collected.size < maxItems) {
-            val page = PlaylistInfo.getMoreItems(ServiceList.YouTube, info.url, nextPage)
+        var pagesFetched = 0
+        val seenPages = mutableSetOf<String>()
+        while (Page.isValid(nextPage) && collected.size < maxItems && pagesFetched < MAX_PLAYLIST_PAGES) {
+            val pageKey = "${nextPage.url.orEmpty()}|${nextPage.id.orEmpty()}"
+            if (!seenPages.add(pageKey)) break
+            val prevCount = collected.size
+            val page = runCatching {
+                PlaylistInfo.getMoreItems(ServiceList.YouTube, playlistUrl, nextPage)
+            }.onFailure {
+                Log.w(TAG, "Playlist continuation failed after $prevCount tracks: ${it.message}")
+            }.getOrNull() ?: break
             appendItems(page.items.orEmpty())
+            if (collected.size == prevCount) break
             nextPage = page.nextPage
+            pagesFetched++
         }
 
         return ResolvedYouTubePlaylist(
             title = info.name ?: "YouTube Playlist",
             uploader = info.uploaderName ?: "YouTube",
-            url = info.url ?: url,
+            url = playlistUrl,
             items = collected
         )
     }
@@ -152,7 +171,9 @@ object YouTubeResolver {
         val url = extractUrl(sharedText)
             ?: throw IllegalArgumentException("No valid http/https URL in text")
         val info = StreamInfo.getInfo(ServiceList.YouTube, url)
-        val candidates = info.audioStreams.filter { it.isUrl && it.content.isNotBlank() }
+        val candidates = info.audioStreams.filter {
+            it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.isUrl && it.content.isNotBlank()
+        }
         if (candidates.isEmpty()) {
             throw IOException("No progressive URL audio streams returned for $url")
         }
@@ -164,13 +185,12 @@ object YouTubeResolver {
             fmt == MediaFormat.WEBMA_OPUS ||
             fmt == MediaFormat.OPUS ||
             codec.contains("opus", ignoreCase = true)
-        val expectedRate = if (isOpus) 48000 else 44100
         val mime = fmt?.mimeType ?: if (isOpus) "audio/webm" else "audio/mp4"
 
         runCatching {
             Log.i(
                 TAG,
-                "YT_RESOLVED itag=${chosen.itag} codec=$codec bitrate=${chosen.averageBitrate}kbps mime=$mime expectedRate=$expectedRate title=${info.name}"
+                "YT_RESOLVED itag=${chosen.itag} codec=$codec bitrate=${chosen.averageBitrate}kbps mime=$mime title=${info.name}"
             )
         }
         return ResolvedYouTubeAudio(
@@ -182,7 +202,6 @@ object YouTubeResolver {
             codec = codec,
             bitrateKbps = chosen.averageBitrate,
             mimeType = mime,
-            expectedSampleRate = expectedRate,
             durationMs = if (info.duration > 0) info.duration * 1000L else 0L
         )
     }

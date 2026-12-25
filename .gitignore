@@ -12,6 +12,14 @@ android-app/local.properties
 *.so
 *.o
 *.a
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pepk
+keystore.properties
+signing.properties
+release-artifacts/
 lib/
 
 # Device snapshots & temporary captures

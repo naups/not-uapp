@@ -6,14 +6,17 @@ on:
       - main
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-verify-release:
-    name: Build, Test, 16 KB Audit & Release
+  build-verify:
+    name: Build, Test & 16 KB Audit
     runs-on: ubuntu-latest
 
     steps:
@@ -68,24 +71,43 @@ jobs:
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
-          unzip -q -o "$DEBUG_APK" "lib/arm64-v8a/libnotuapp_usb.so" -d "$TMP_DIR"
-          SO_PATH="$TMP_DIR/lib/arm64-v8a/libnotuapp_usb.so"
 
-          echo "=== Checking ELF LOAD segments for 0x4000 (16 KB) alignment ==="
-          "$READELF" -l "$SO_PATH" | tee "$TMP_DIR/elf.txt"
-          LOAD_COUNT=$(grep -cE '^[[:space:]]*LOAD[[:space:]]+' "$TMP_DIR/elf.txt")
-          if [ "$LOAD_COUNT" -eq 0 ]; then
-            echo "ERROR: No LOAD segments found in libnotuapp_usb.so"
-            exit 1
-          fi
-          if grep -E '^[[:space:]]*LOAD[[:space:]]+' "$TMP_DIR/elf.txt" | grep -vqE '0x4000[[:space:]]*$'; then
-            echo "ERROR: Found LOAD segment not aligned to 16 KB (0x4000)"
-            exit 1
-          fi
+          for APK_LABEL in "debug:$DEBUG_APK" "release:$RELEASE_APK"; do
+            NAME="${APK_LABEL%%:*}"
+            APK_PATH="${APK_LABEL#*:}"
+            OUT_DIR="$TMP_DIR/$NAME"
+            mkdir -p "$OUT_DIR"
 
-          echo "=== Verifying 16 KB APK zipalign ==="
-          "$ZIPALIGN" -c -P 16 -v 4 "$DEBUG_APK" >/dev/null
-          "$ZIPALIGN" -c -P 16 -v 4 "$RELEASE_APK" >/dev/null
+            echo "=== Checking all .so ELF LOAD segments in $NAME APK ==="
+            unzip -q -o "$APK_PATH" "lib/*/*.so" -d "$OUT_DIR" || true
+            SO_COUNT=0
+            while IFS= read -r -d '' SO_PATH; do
+              SO_COUNT=$((SO_COUNT + 1))
+              ELF_TXT="$TMP_DIR/elf-${NAME}-${SO_COUNT}.txt"
+              "$READELF" -l "$SO_PATH" > "$ELF_TXT"
+              LOAD_COUNT=$(grep -cE '^[[:space:]]*LOAD[[:space:]]+' "$ELF_TXT" || true)
+              if [ "$LOAD_COUNT" -eq 0 ]; then
+                echo "ERROR: No LOAD segments found in $SO_PATH"
+                exit 1
+              fi
+              while IFS= read -r ALIGN_HEX; do
+                ALIGN_DEC=$((ALIGN_HEX))
+                if [ "$ALIGN_DEC" -lt 16384 ] || [ $((ALIGN_DEC % 16384)) -ne 0 ]; then
+                  echo "ERROR: $SO_PATH ($NAME) has LOAD segment alignment $ALIGN_HEX (not a 16 KB multiple)"
+                  exit 1
+                fi
+              done < <(awk '/^[[:space:]]*LOAD[[:space:]]+/ { print $NF }' "$ELF_TXT")
+              echo "  OK: ${SO_PATH#$OUT_DIR/} ($LOAD_COUNT LOAD segments aligned to 16 KB multiple)"
+            done < <(find "$OUT_DIR" -type f -name '*.so' -print0)
+
+            if [ "$SO_COUNT" -eq 0 ]; then
+              echo "ERROR: No native .so libraries found in $NAME APK"
+              exit 1
+            fi
+
+            echo "=== Verifying 16 KB APK zipalign ($NAME) ==="
+            "$ZIPALIGN" -c -P 16 -v 4 "$APK_PATH" >/dev/null
+          done
           echo "16KB_VERIFY=PASS"
 
       - name: Stage Release Artifacts & Checksums
@@ -95,7 +117,8 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             LABEL="${GITHUB_REF_NAME}"
           else
-            LABEL="v0.2-alpha-${GITHUB_SHA:0:7}"
+            VERSION_NAME="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' android-app/app/build.gradle.kts | head -n 1)"
+            LABEL="${VERSION_NAME:-dev}-${GITHUB_SHA:0:7}"
           fi
           mkdir -p release-artifacts
           cp android-app/app/build/outputs/apk/debug/app-debug.apk "release-artifacts/not-uapp-${LABEL}-arm64-debug.apk"
@@ -111,29 +134,27 @@ jobs:
           path: release-artifacts/*
           retention-days: 30
 
+  release:
+    name: Publish GitHub Release
+    needs: build-verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download staged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: not-uapp-${{ github.ref_name }}
+          path: release-artifacts
+
       - name: Publish GitHub Release on Tag Push
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: "not-uapp ${{ github.ref_name }}"
           prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
           generate_release_notes: true
-          body: |
-            ## not-uapp `${{ github.ref_name }}`
-
-            Compiled and verified automatically via GitHub Actions (`JDK 17` · `Gradle 8.13` · `AGP 8.10.0` · `NDK 27.3.13750724` · `arm64-v8a` 16 KB ELF + `zipalign -c -P 16` verified).
-
-            ### Highlights in `v0.2-alpha`
-            - **Real-Time Native 5-Band Double-Precision Biquad PEQ** inside `usbdevfs` `pumpLoop` (`60 Hz`, `230 Hz`, `1 kHz`, `3.6 kHz`, `14 kHz`, auto headroom pre-amp, `< 40 ms` live slider response) with strict 2-way coupling to **Bit-Perfect USB Output**.
-            - **Zero-Silence App Switching & Audio Handoff**: Fast-stop `usbdevfs` drain, automatic **100% (0.0 dB, unmuted) DAC hardware volume restore** before kernel rebind, proactive DAC release on Pause / Background / `AUDIOFOCUS_LOSS`, and seamless auto-reclaim & resume at the saved timestamp.
-            - **Per-Profile Persistent DSP & Full 3-Theme Parity**: Switching between `USB DAC` and `Phone Speaker` preserves each profile's saved preset; all 6 presets (`Off (Bit-Perfect)`, `Flat`, `Harman`, `Vocal`, `Bass+`, `Custom`) + 5-band PEQ (including draggable vertical bars in Material 3 Expressive) available across all 3 themes.
-            - **Live USB DAC Status & 5-Stage Visual Signal Flow Graph**: Honest hardware clock/driver ownership telemetry (`not-uapp Direct (usbdevfs)` vs `Android System (ALSA)`), optional `NotificationListenerService` external app & track display (e.g. YouTube Music Morphe), centered `Signal Path & Verification` sheet, and non-hardcoded sample rate/depth display.
-            - **Fullscreen Immersive Mode & Adaptive Launcher Icon**: Edge-to-edge immersive navigation (swipe to reveal, toggleable in Settings) and minimalist vector adaptive launcher icon with Android 13–16 monochrome theme support.
-
-            ### Artifacts
-            - `not-uapp-${{ github.ref_name }}-arm64-debug.apk` — ready to install directly via `adb install -r` or sideload.
-            - `not-uapp-${{ github.ref_name }}-arm64-release-unsigned.apk` — unsigned release build for custom signing.
-            - `SHA256SUMS.txt` — SHA-256 verification checksums.
           files: |
             release-artifacts/*.apk
             release-artifacts/SHA256SUMS.txt
