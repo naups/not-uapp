@@ -66,6 +66,38 @@ function Extract-LineValue {
     return "<unavailable>"
 }
 
+function Extract-BalancedBlocks {
+    param(
+        [string]$Text,
+        [string]$StartPattern,
+        [char]$OpenChar,
+        [char]$CloseChar
+    )
+    $blocks = @()
+    foreach ($m in [regex]::Matches($Text, $StartPattern)) {
+        $openIdx = $Text.IndexOf($OpenChar, $m.Index)
+        if ($openIdx -lt 0) { continue }
+        $depth = 0
+        $endIdx = -1
+        for ($i = $openIdx; $i -lt $Text.Length; $i++) {
+            $ch = $Text[$i]
+            if ($ch -eq $OpenChar) {
+                $depth++
+            } elseif ($ch -eq $CloseChar) {
+                $depth--
+                if ($depth -eq 0) {
+                    $endIdx = $i
+                    break
+                }
+            }
+        }
+        if ($endIdx -gt $openIdx) {
+            $blocks += $Text.Substring($m.Index, ($endIdx - $m.Index) + 1)
+        }
+    }
+    return $blocks
+}
+
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host " Samsung M15 5G Audio Pipeline Audit (DAC + Everyday DSP) " -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -139,19 +171,22 @@ try {
     $policyDump = (Invoke-AdbShell "dumpsys media.audio_policy") -join "`n"
 
     $matchedBlock = ""
-    if ($usbDump -match "(?ms)(devices=\[[\s\S]*?(?:Realtek USB2\.0 Audio|mClass=1,mSubclass=2|interface_class=1)[\s\S]*?\])") {
-        $matchedBlock = $Matches[1]
-    }
-    $devBlocks = [regex]::Matches($usbDump, '(?ms)(UsbDevice\[[^\]]+\]|devices=\{[^}]+\}|^\s*mName=[^\r\n]+[\s\S]{0,600}?(?=^\s*mName=|\Z))')
-    foreach ($db in $devBlocks) {
-        $val = $db.Groups[1].Value
-        if ($val -match "Realtek USB2\.0 Audio" -or $val -match "mClass=1[^\r\n]*mSubclass=2" -or $val -match "class=1\s+subclass=2") {
+    $devBlocks = @()
+    $devBlocks += Extract-BalancedBlocks -Text $usbDump -StartPattern 'UsbDevice\[' -OpenChar '[' -CloseChar ']'
+    $devBlocks += Extract-BalancedBlocks -Text $usbDump -StartPattern '(?m)^\s*devices\s*=?\s*\{' -OpenChar '{' -CloseChar '}'
+    foreach ($val in $devBlocks) {
+        if (
+            $val -match "Realtek USB2\.0 Audio" -or
+            $val -match "mClass=1\b[^\]\r\n]*mSubclass=2\b" -or
+            $val -match "(?s)\binterfaces\s*=?\s*\{[^{}]*\bclass=1\b[^{}]*\bsubclass=2\b" -or
+            $val -match "interface_class=1[\s\S]{0,80}?interface_subclass=2"
+        ) {
             $matchedBlock = $val
             break
         }
     }
-    $policyHasUsb = ($policyDump -match "AUDIO_DEVICE_OUT_USB_HEADSET|AUDIO_DEVICE_OUT_USB_DEVICE")
-    $usbConnected = (-not [string]::IsNullOrEmpty($matchedBlock)) -or ($usbDump -match "Realtek USB2\.0 Audio") -or $policyHasUsb
+    $policyHasUsb = ($policyDump -match 'AUDIO_DEVICE_OUT_USB_(?:HEADSET|DEVICE),\s*@:card=\d+;device=\d+')
+    $usbConnected = (-not [string]::IsNullOrEmpty($matchedBlock)) -or $policyHasUsb
 
     if ($usbConnected) {
         $usbVid = if ($matchedBlock -and $matchedBlock -match "vendor_id=(\d+)") { $Matches[1] } elseif ($matchedBlock -and $matchedBlock -match "mVendorId=(\d+)") { $Matches[1] } else { "?" }
@@ -160,7 +195,7 @@ try {
         $pidHex = if ($usbPid -match '^\d+$') { "0x$(([int]$usbPid).ToString('X4'))" } else { "?" }
         Write-Host ">> Mode: USB DAC Connected (VID=$usbVid / $vidHex, PID=$usbPid / $pidHex)" -ForegroundColor Green
 
-        if ($policyDump -match 'card=(\d+);device=(\d+)[\s\S]{0,120}?(?:AUDIO_DEVICE_OUT_USB_HEADSET|AUDIO_DEVICE_OUT_USB_DEVICE|Realtek USB2\.0 Audio)') {
+        if ($policyDump -match 'AUDIO_DEVICE_OUT_USB_(?:HEADSET|DEVICE),\s*@:card=(\d+);device=(\d+)') {
             Write-Host "   ALSA route: card=$($Matches[1]), device=$($Matches[2])" -ForegroundColor Gray
         }
     } else {

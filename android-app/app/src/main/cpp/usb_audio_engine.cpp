@@ -81,6 +81,7 @@ void UsbEngine::initRing(size_t bytes) {
 }
 
 void UsbEngine::resetHashesLocked(uint64_t fullLimitBytes, uint64_t earlyLimitBytes) {
+    hashGeneration.fetch_add(1, std::memory_order_release);
     decHasher.reset();
     usbHasher.reset();
     nonZeroLowBits.store(0);
@@ -140,8 +141,9 @@ size_t UsbEngine::pushRing(const uint8_t* data, size_t len, uint64_t* outLowBits
     return offset;
 }
 
-size_t UsbEngine::popRingForUrb(uint8_t* dst, size_t len, size_t frameBytes) {
+size_t UsbEngine::popRingForUrb(uint8_t* dst, size_t len, size_t frameBytes, uint64_t* outHashGen) {
     std::lock_guard<std::mutex> lk(mu);
+    if (outHashGen) *outHashGen = hashGeneration.load(std::memory_order_acquire);
     size_t take = 0;
     if (eofFlag.load()) {
         if (ringAvail < frameBytes) {
@@ -263,7 +265,8 @@ void UsbEngine::pumpLoop(int silenceLeadUrbs, uint64_t stopAfterFrames, bool all
         if (emitSilence) {
             memset(slot.buf, 0, totalBytes);
         } else {
-            size_t got = popRingForUrb(slot.buf, totalBytes, (size_t)frameBytes);
+            uint64_t poppedHashGen = 0;
+            size_t got = popRingForUrb(slot.buf, totalBytes, (size_t)frameBytes, &poppedHashGen);
             if (got == 0) {
                 memset(slot.buf, 0, totalBytes);
                 if (!eofFlag.load() && startAudioCounted) underruns.fetch_add(1);
@@ -289,7 +292,9 @@ void UsbEngine::pumpLoop(int silenceLeadUrbs, uint64_t stopAfterFrames, bool all
                     localPeq.processBufferInPlace(slot.buf, totalBytes, channels, subslot);
                 }
                 std::lock_guard<std::mutex> hlk(hashMu);
-                usbHasher.update(slot.buf, got, hashLimitBytes.load(), earlyHashLimitBytes.load());
+                if (poppedHashGen == hashGeneration.load(std::memory_order_acquire)) {
+                    usbHasher.update(slot.buf, got, hashLimitBytes.load(), earlyHashLimitBytes.load());
+                }
             }
         }
 

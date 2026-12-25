@@ -242,9 +242,6 @@ class NotUappController(
         }
         scope.launch(ioDispatcher) {
             val rebind = runCatching { backend.stopAndRebind(tryRebind = tryRebind) }.getOrDefault("released")
-            if (!disconnected) {
-                _uiState.update { it.copy(statusBanner = "$statusBanner ($rebind)") }
-            }
             appendLog("RELEASE [$rebind]: $statusBanner")
             refreshHardwareStatus()
         }
@@ -512,7 +509,7 @@ class NotUappController(
 
     fun play() {
         val cur = _uiState.value
-        if (cur.isPlaying) return
+        if (cur.isPlaying || cur.isBuffering) return
         if ((cur.autoReleasedForSystem || (!cur.isPaused && cur.driverOwner != DriverOwner.NOT_UAPP_DIRECT)) && lastPlayedTarget != null) {
             val target = lastPlayedTarget ?: return
             val resumeMs = cur.savedResumePositionMs

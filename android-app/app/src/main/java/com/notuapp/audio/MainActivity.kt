@@ -37,6 +37,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var runtime: NotUappRuntime.Instance
     private lateinit var controller: NotUappController
     private var currentImmersiveMode: Boolean = true
+    private val permissionRequester: (android.hardware.usb.UsbDevice) -> Unit = { dev ->
+        runOnUiThread { runtime.session.requestPermission(dev) }
+    }
 
     private val usbPermReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -71,7 +74,7 @@ class MainActivity : ComponentActivity() {
 
         runtime = NotUappRuntime.get(applicationContext)
         controller = runtime.controller
-        runtime.permissionRequester = { dev -> runOnUiThread { runtime.session.requestPermission(dev) } }
+        runtime.permissionRequester = permissionRequester
 
         val mediaPermission = requiredAudioPermission()
         val hasPerm = ContextCompat.checkSelfPermission(this, mediaPermission) == PackageManager.PERMISSION_GRANTED
@@ -216,7 +219,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        runtime.permissionRequester = null
+        if (::runtime.isInitialized && runtime.permissionRequester === permissionRequester) {
+            runtime.permissionRequester = null
+        }
         runCatching { unregisterReceiver(usbPermReceiver) }
         super.onDestroy()
     }

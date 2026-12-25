@@ -3,6 +3,7 @@ package com.notuapp.audio
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbInterface
@@ -20,10 +21,17 @@ class UsbAudioSession(private val context: Context) {
 
         fun isSupportedUsbAudioDevice(dev: UsbDevice): Boolean {
             if (dev.vendorId == RUYI_VID && dev.productId == RUYI_PID) return true
-            return (0 until dev.interfaceCount).any {
-                val iface = dev.getInterface(it)
-                iface.interfaceClass == 1 && iface.interfaceSubclass == 2
+            for (i in 0 until dev.interfaceCount) {
+                val iface = dev.getInterface(i)
+                if (iface.interfaceClass != UsbConstants.USB_CLASS_AUDIO || iface.interfaceSubclass != 2) continue
+                for (e in 0 until iface.endpointCount) {
+                    val ep = iface.getEndpoint(e)
+                    if (ep.type == UsbConstants.USB_ENDPOINT_XFER_ISOC && ep.direction == UsbConstants.USB_DIR_OUT) {
+                        return true
+                    }
+                }
             }
+            return false
         }
     }
 

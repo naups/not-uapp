@@ -355,6 +355,27 @@ class NotUappVerificationSuiteTest {
     }
 
     @Test
+    fun playWhileBuffering_doesNotRestartInFlightYoutubeResolve() {
+        runBlocking { preferences.settingsFlow.first() }
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        fakeBackend.youtubeStartGate = gate
+        controller.submitYouTubeInput("https://youtu.be/abc111")
+        assertTrue(controller.uiState.value.isBuffering)
+        assertEquals(1, fakeBackend.youtubeStartCount)
+
+        controller.play()
+        controller.play()
+        assertEquals(1, fakeBackend.youtubeStartCount)
+
+        gate.complete(Unit)
+        assertTrue(controller.uiState.value.isPlaying)
+        assertFalse(controller.uiState.value.isBuffering)
+
+        controller.stopAndRebind()
+        assertEquals("DAC released to Android", controller.uiState.value.statusBanner)
+    }
+
+    @Test
     fun libraryYoutubePlaylist_scansAndQueuesTracksForBitPerfectPlayback() {
         composeRule.setContent {
             NotUappApp(
@@ -420,6 +441,8 @@ class NotUappVerificationSuiteTest {
         var nativeRunning = false
         var failNextLocalStart = false
         var localStartCount = 0
+        var youtubeStartCount = 0
+        var youtubeStartGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
         var lastSeekMs = -1L
         var lastVolumePercent = -1
         var lastYouTubeUrl = ""
@@ -552,6 +575,8 @@ class NotUappVerificationSuiteTest {
             pausedState = false
             nativeRunning = true
             exclusiveClaimed = true
+            youtubeStartCount++
+            youtubeStartGate?.await()
             lastYouTubeUrl = input
             val rate = if (preferOpus48k) 48000 else 44100
             return PlaybackStartResult(

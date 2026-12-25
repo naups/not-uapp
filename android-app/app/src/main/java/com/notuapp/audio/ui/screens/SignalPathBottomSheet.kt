@@ -17,6 +17,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -133,12 +136,12 @@ fun SignalPathBottomSheet(
             Spacer(Modifier.height(12.dp))
 
             val directSessionActive = state.driverOwner == DriverOwner.NOT_UAPP_DIRECT && (tel.running || state.isPaused)
-            val (proofLabel, proofColor) = when {
-                directSessionActive && state.peqEngineActive -> "MODIFIED BY PEQ" to p.accentForeground
-                directSessionActive && tel.exactMatch -> "EXACT MATCH" to p.statusGreen
+            val (proofLabel, proofColor, proofIcon) = when {
+                directSessionActive && state.peqEngineActive -> Triple("MODIFIED BY PEQ", p.accentForeground, Icons.Rounded.Tune)
+                directSessionActive && tel.exactMatch -> Triple("EXACT MATCH", p.statusGreen, Icons.Rounded.CheckCircle)
                 directSessionActive && tel.decHash.isNotBlank() && tel.usbHash.isNotBlank() && !tel.exactMatch ->
-                    "HASH MISMATCH" to p.dangerRed
-                else -> "AWAITING STREAM" to p.textMuted
+                    Triple("HASH MISMATCH", p.dangerRed, Icons.Rounded.Warning)
+                else -> Triple("AWAITING STREAM", p.textMuted, Icons.Rounded.GraphicEq)
             }
             Column(
                 modifier = Modifier
@@ -161,7 +164,7 @@ fun SignalPathBottomSheet(
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     Icon(
-                        Icons.Rounded.CheckCircle,
+                        proofIcon,
                         contentDescription = null,
                         tint = proofColor,
                         modifier = Modifier.size(15.dp)

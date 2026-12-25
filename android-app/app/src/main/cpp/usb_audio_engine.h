@@ -91,6 +91,7 @@ struct UsbEngine {
 
     // Lock ordering: always acquire mu before hashMu when nesting.
     std::mutex hashMu;
+    std::atomic<uint64_t> hashGeneration{0};
     StreamHasher decHasher;
     StreamHasher usbHasher;
 
@@ -117,7 +118,7 @@ struct UsbEngine {
     void clearRingAndResetHashes();
     void flushForStreamSeek();
     size_t pushRing(const uint8_t* data, size_t len, uint64_t* outLowBits = nullptr, int srcBits = 16);
-    size_t popRingForUrb(uint8_t* dst, size_t len, size_t frameBytes);
+    size_t popRingForUrb(uint8_t* dst, size_t len, size_t frameBytes, uint64_t* outHashGen = nullptr);
     void prepareSessionLocked(
         int fd, int ep, int sr, int subslot, int maxPkt, int pps, int srcBits, uint64_t hashFramesLimit
     );

@@ -36,7 +36,9 @@ class UsbDspReceiver : BroadcastReceiver() {
                     }
                     UsbManager.ACTION_USB_DEVICE_DETACHED -> {
                         val usbMgr = appContext.getSystemService(Context.USB_SERVICE) as UsbManager
-                        val stillAttached = usbMgr.deviceList.values.any { UsbAudioSession.isSupportedUsbAudioDevice(it) }
+                        val stillAttached = usbMgr.deviceList.values.any {
+                            it.deviceName != device?.deviceName && UsbAudioSession.isSupportedUsbAudioDevice(it)
+                        }
                         if (!stillAttached && settings.autoRestoreEveryday) {
                             Log.i(TAG, "USB_DEVICE_DETACHED -> restore everyday DSP (eqIdx=$speakerPresetIdx)")
                             SamsungDspController.restoreEverydayDspWithPreset(appContext, speakerPresetIdx, force = true)

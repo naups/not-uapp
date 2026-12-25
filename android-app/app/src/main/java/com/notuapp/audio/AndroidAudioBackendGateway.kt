@@ -14,6 +14,7 @@ import com.notuapp.audio.ui.TelemetryPollResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 class AndroidAudioBackendGateway(
     private val context: Context,
@@ -265,12 +266,13 @@ class AndroidAudioBackendGateway(
             ?: return PlaybackStartResult(false, errorMessage = "USB DAC not connected or permission required")
 
         val deferred = CompletableDeferred<PlaybackStartResult>()
+        val startupCancelled = AtomicBoolean(false)
         streamDecoder.start(
             streamUrl = resolved.streamUrl,
             session = session,
             onStarted = { rate, bits, alt, durMs ->
                 val finalDur = if (durMs > 0L) durMs else resolved.durationMs
-                if (!deferred.isCompleted) {
+                if (!startupCancelled.get() && !deferred.isCompleted) {
                     onForegroundStarted("${resolved.title} (itag=${resolved.itag} ${rate}Hz/${bits}b)", session.currentVolumePercent)
                     deferred.complete(
                         PlaybackStartResult(
@@ -302,8 +304,14 @@ class AndroidAudioBackendGateway(
             },
             onProgress = onProgress,
             onCompleted = onCompleted,
+            onCancelled = {
+                if (!deferred.isCompleted) {
+                    deferred.complete(PlaybackStartResult(false, errorMessage = "Playback cancelled"))
+                }
+            },
             onLog = onLog,
             onError = { err ->
+                if (startupCancelled.get()) return@start
                 Log.e(TAG, "YT_PLAY_ERROR: $err")
                 if (!deferred.isCompleted) {
                     releaseAfterStartFailure()
@@ -316,7 +324,10 @@ class AndroidAudioBackendGateway(
         return try {
             deferred.await()
         } catch (e: CancellationException) {
+            startupCancelled.set(true)
+            deferred.cancel(e)
             streamDecoder.stop()
+            releaseAfterStartFailure()
             throw e
         }
     }

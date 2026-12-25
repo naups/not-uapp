@@ -83,6 +83,7 @@ class MediaCodecStreamDecoder {
         onStarted: (rate: Int, bits: Int, alt: AltFormatInfo, durationMs: Long) -> Unit,
         onProgress: (positionMs: Long, durationMs: Long) -> Unit = { _, _ -> },
         onCompleted: () -> Unit = {},
+        onCancelled: () -> Unit = {},
         onLog: (String) -> Unit,
         onError: (String) -> Unit
     ) {
@@ -186,6 +187,7 @@ class MediaCodecStreamDecoder {
                         if (cancelToken.get()) return
                         throw IOException("USB DAC session closed before stream start")
                     }
+                    if (cancelToken.get()) return
                     nativeStarted = true
                     Log.i(
                         TAG,
@@ -310,9 +312,13 @@ class MediaCodecStreamDecoder {
                 runCatching { codec?.release() }
                 runCatching { extractor?.release() }
                 runCatching { source?.close() }
-                if (!nativeStarted && !errorReported) {
+                if (cancelToken.get()) {
+                    if (!nativeStarted && !errorReported) {
+                        onCancelled()
+                    }
+                } else if (!nativeStarted && !errorReported) {
                     onError("Playback aborted")
-                } else if (completedNaturally && !cancelToken.get() && !errorReported) {
+                } else if (completedNaturally && !errorReported) {
                     onCompleted()
                 }
             }
