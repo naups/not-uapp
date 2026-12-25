@@ -8,3 +8,9 @@
 -dontwarn org.mozilla.javascript.JavaToJSONConverters
 -dontwarn javax.script.**
 -dontwarn jdk.dynalink.**
+
+## Strip verbose/debug Logcat calls in release builds (preserve info/warn/error)
+-assumenosideeffects class android.util.Log {
+    public static int v(...);
+    public static int d(...);
+}

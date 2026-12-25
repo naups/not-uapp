@@ -9,11 +9,23 @@ add_library(
     decoders.c
 )
 
+target_compile_options(
+    notuapp_usb
+    PRIVATE
+    $<$<CONFIG:Debug>:-O2>
+    $<$<NOT:$<CONFIG:Debug>>:-O3>
+    $<$<NOT:$<CONFIG:Debug>>:-DNDEBUG>
+    $<$<NOT:$<CONFIG:Debug>>:-ffunction-sections>
+    $<$<NOT:$<CONFIG:Debug>>:-fdata-sections>
+    $<$<NOT:$<CONFIG:Debug>>:-fvisibility=hidden>
+)
+
 target_link_options(
     notuapp_usb
     PRIVATE
     "-Wl,-z,max-page-size=16384"
     "-Wl,-z,common-page-size=16384"
+    $<$<NOT:$<CONFIG:Debug>>:-Wl,--gc-sections>
 )
 
 target_include_directories(

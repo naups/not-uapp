@@ -57,57 +57,64 @@ jobs:
         working-directory: android-app
         run: gradle testDebugUnitTest --no-daemon
 
-      - name: Build Debug & Release APKs + Lint Vital
+      - name: Build Optimized Release APK + Lint Vital
         working-directory: android-app
-        run: gradle assembleDebug assembleRelease lintVitalRelease --no-daemon
+        run: gradle assembleRelease lintVitalRelease --no-daemon
 
-      - name: Verify 16 KB ELF Page Alignment & APK Zipalign
+      - name: Verify Non-Debug Release, Size, 16 KB ELF Page Alignment & APK Zipalign
         run: |
           set -euo pipefail
-          DEBUG_APK="android-app/app/build/outputs/apk/debug/app-debug.apk"
           RELEASE_APK="android-app/app/build/outputs/apk/release/app-release-unsigned.apk"
           READELF="${ANDROID_HOME}/ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           ZIPALIGN="${ANDROID_HOME}/build-tools/35.0.0/zipalign"
+          AAPT2="${ANDROID_HOME}/build-tools/35.0.0/aapt2"
 
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
 
-          for APK_LABEL in "debug:$DEBUG_APK" "release:$RELEASE_APK"; do
-            NAME="${APK_LABEL%%:*}"
-            APK_PATH="${APK_LABEL#*:}"
-            OUT_DIR="$TMP_DIR/$NAME"
-            mkdir -p "$OUT_DIR"
+          APK_BYTES=$(stat -c%s "$RELEASE_APK")
+          echo "=== Release APK size: ${APK_BYTES} bytes ($(du -h "$RELEASE_APK" | cut -f1)) ==="
 
-            echo "=== Checking all .so ELF LOAD segments in $NAME APK ==="
-            unzip -q -o "$APK_PATH" "lib/*/*.so" -d "$OUT_DIR" || true
-            SO_COUNT=0
-            while IFS= read -r -d '' SO_PATH; do
-              SO_COUNT=$((SO_COUNT + 1))
-              ELF_TXT="$TMP_DIR/elf-${NAME}-${SO_COUNT}.txt"
-              "$READELF" -l "$SO_PATH" > "$ELF_TXT"
-              LOAD_COUNT=$(grep -cE '^[[:space:]]*LOAD[[:space:]]+' "$ELF_TXT" || true)
-              if [ "$LOAD_COUNT" -eq 0 ]; then
-                echo "ERROR: No LOAD segments found in $SO_PATH"
-                exit 1
-              fi
-              while IFS= read -r ALIGN_HEX; do
-                ALIGN_DEC=$((ALIGN_HEX))
-                if [ "$ALIGN_DEC" -lt 16384 ] || [ $((ALIGN_DEC % 16384)) -ne 0 ]; then
-                  echo "ERROR: $SO_PATH ($NAME) has LOAD segment alignment $ALIGN_HEX (not a 16 KB multiple)"
-                  exit 1
-                fi
-              done < <(awk '/^[[:space:]]*LOAD[[:space:]]+/ { print $NF }' "$ELF_TXT")
-              echo "  OK: ${SO_PATH#$OUT_DIR/} ($LOAD_COUNT LOAD segments aligned to 16 KB multiple)"
-            done < <(find "$OUT_DIR" -type f -name '*.so' -print0)
+          BADGING="$("$AAPT2" dump badging "$RELEASE_APK")"
+          if grep -q "application-debuggable" <<< "$BADGING"; then
+            echo "ERROR: Release APK has application-debuggable flag set!"
+            exit 1
+          fi
+          echo "NONDEBUG_VERIFY=PASS"
 
-            if [ "$SO_COUNT" -eq 0 ]; then
-              echo "ERROR: No native .so libraries found in $NAME APK"
+          OUT_DIR="$TMP_DIR/release"
+          mkdir -p "$OUT_DIR"
+
+          echo "=== Checking all .so ELF LOAD segments in release APK ==="
+          unzip -q -o "$RELEASE_APK" "lib/*/*.so" -d "$OUT_DIR" || true
+          SO_COUNT=0
+          while IFS= read -r -d '' SO_PATH; do
+            SO_COUNT=$((SO_COUNT + 1))
+            ELF_TXT="$TMP_DIR/elf-release-${SO_COUNT}.txt"
+            "$READELF" -l "$SO_PATH" > "$ELF_TXT"
+            LOAD_COUNT=$(grep -cE '^[[:space:]]*LOAD[[:space:]]+' "$ELF_TXT" || true)
+            if [ "$LOAD_COUNT" -eq 0 ]; then
+              echo "ERROR: No LOAD segments found in $SO_PATH"
               exit 1
             fi
+            while IFS= read -r ALIGN_HEX; do
+              ALIGN_DEC=$((ALIGN_HEX))
+              if [ "$ALIGN_DEC" -lt 16384 ] || [ $((ALIGN_DEC % 16384)) -ne 0 ]; then
+                echo "ERROR: $SO_PATH (release) has LOAD segment alignment $ALIGN_HEX (not a 16 KB multiple)"
+                exit 1
+              fi
+            done < <(awk '/^[[:space:]]*LOAD[[:space:]]+/ { print $NF }' "$ELF_TXT")
+            SO_BYTES=$(stat -c%s "$SO_PATH")
+            echo "  OK: ${SO_PATH#$OUT_DIR/} (${SO_BYTES} bytes, $LOAD_COUNT LOAD segments aligned to 16 KB multiple)"
+          done < <(find "$OUT_DIR" -type f -name '*.so' -print0)
 
-            echo "=== Verifying 16 KB APK zipalign ($NAME) ==="
-            "$ZIPALIGN" -c -P 16 -v 4 "$APK_PATH" >/dev/null
-          done
+          if [ "$SO_COUNT" -eq 0 ]; then
+            echo "ERROR: No native .so libraries found in release APK"
+            exit 1
+          fi
+
+          echo "=== Verifying 16 KB APK zipalign (release) ==="
+          "$ZIPALIGN" -c -P 16 -v 4 "$RELEASE_APK" >/dev/null
           echo "16KB_VERIFY=PASS"
 
       - name: Stage Release Artifacts & Checksums
@@ -121,7 +128,6 @@ jobs:
             LABEL="${VERSION_NAME:-dev}-${GITHUB_SHA:0:7}"
           fi
           mkdir -p release-artifacts
-          cp android-app/app/build/outputs/apk/debug/app-debug.apk "release-artifacts/not-uapp-${LABEL}-arm64-debug.apk"
           cp android-app/app/build/outputs/apk/release/app-release-unsigned.apk "release-artifacts/not-uapp-${LABEL}-arm64-release-unsigned.apk"
           (cd release-artifacts && sha256sum *.apk > SHA256SUMS.txt)
           cat release-artifacts/SHA256SUMS.txt
